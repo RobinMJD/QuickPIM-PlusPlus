@@ -1,8 +1,15 @@
 import { getEffectiveTrackedRequestStatus } from "./requestTracking";
 import { activationItemIdentitiesMatch } from "./activationIdentity";
-import type { ActivationItem, RequestOperationItemRecord, RequestOperationRecord, TrackedPimRequest } from "./types";
+import type { ActivationItem, RequestOperationItemRecord, RequestOperationRecord, TrackedPimRequest, TrackedPimRequestStatus } from "./types";
 
-export interface RequestItemProgress { label: string; pending: boolean; attention: boolean; operationId?: string }
+export interface RequestItemProgress {
+  label: string;
+  pending: boolean;
+  attention: boolean;
+  operationId?: string;
+  trackedId?: string;
+  status?: TrackedPimRequestStatus;
+}
 export type RequestProgressResolver = (operation: RequestOperationRecord, item: RequestOperationItemRecord, tracked: TrackedPimRequest[]) => RequestItemProgress;
 const pendingStatuses = new Set(["submitted", "pendingApproval", "provisioning", "scheduled"]);
 export function getRequestItemProgress(operation: RequestOperationRecord, item: RequestOperationItemRecord, tracked: TrackedPimRequest[]): RequestItemProgress {
@@ -19,7 +26,10 @@ export function getRequestItemProgress(operation: RequestOperationRecord, item: 
     scheduled: "Scheduled", active: "Active", completed: operation.action === "deactivate" ? "Deactivated" : "Completed",
     denied: "Denied", failed: "Failed", canceled: "Canceled", expired: "Expired", unknown: "Outcome unknown", statusUnavailable: "Status unavailable"
   };
-  if (status && labels[status]) return { label: labels[status], pending: pendingStatuses.has(status), attention: ["denied", "failed", "unknown", "statusUnavailable"].includes(status) };
+  if (status && labels[status]) return {
+    label: labels[status], pending: pendingStatuses.has(status), attention: ["denied", "failed", "unknown", "statusUnavailable"].includes(status),
+    ...(request ? { trackedId: request.id, status } : {})
+  };
   if (uncertain) return { label: "Outcome unknown — check Microsoft PIM", pending: false, attention: true };
   if (operation.state === "error" || item.result?.success === false) return { label: "Failed", pending: false, attention: true };
   if (operation.waitingForAccess && item.state === "prepared") return { label: "Waiting for Microsoft access to the original account", pending: true, attention: true };

@@ -48,6 +48,7 @@ export interface BaseActivationItem {
   scopeLabel: string;
   sourceScopeLabel?: string;
   status: ActivationStatus;
+  pendingApprovalRequestId?: string;
   activeAssignmentType?: ActiveAssignmentType;
   activeFrom?: string;
   activeUntil?: string;
@@ -195,6 +196,11 @@ export interface TrackedPimRequest {
 export interface TrackedPimRequestStore {
   version: 1;
   requests: TrackedPimRequest[];
+}
+
+export interface ApprovalStatusResult {
+  status: TrackedPimRequestStatus;
+  activeItem?: ActivationItem;
 }
 
 export interface QuickPimPreferences {

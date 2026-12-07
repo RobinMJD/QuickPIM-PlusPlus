@@ -10,6 +10,7 @@ import type {
   TargetActivationCache
 } from "./types";
 import { createStorageMutationLock } from "./storageMutation";
+import { getActivationItemIdentity } from "./activationIdentity";
 
 export const DATA_CACHE_KEY = "quickPimDataCache.v1";
 export const DEFAULT_ELIGIBLE_CACHE_TTL_MS = 30 * 60 * 1000;
@@ -130,6 +131,32 @@ export async function saveDataCache(cache: QuickPimDataCache): Promise<void> {
 
 export async function clearDataCache(): Promise<void> {
   await withDataCacheMutationLock(() => chrome.storage.local.remove(DATA_CACHE_KEY));
+}
+
+export function replaceApprovalOverlay(items: ActivationItem[], item: ActivationItem, activeItem?: ActivationItem): ActivationItem[] {
+  const identity = getActivationItemIdentity(item);
+  const remaining = items.filter((candidate) => !(candidate.status === "pendingApproval"
+    && candidate.principalId.toLowerCase() === item.principalId.toLowerCase()
+    && getActivationItemIdentity(candidate) === identity
+    && (!candidate.pendingApprovalRequestId
+      || candidate.pendingApprovalRequestId.toLowerCase() === item.pendingApprovalRequestId?.toLowerCase())));
+  return activeItem ? [...remaining, activeItem] : remaining;
+}
+
+export async function saveApprovalOverlay(item: ActivationItem, activeItem: ActivationItem | undefined, startedAt: number): Promise<void> {
+  await withDataCacheMutationLock(async () => {
+    const cache = await loadDataCache();
+    const entry = cache.activeByTarget?.[item.type];
+    if (!entry || Math.max(entry.fetchedAt, entry.refreshStartedAt || 0) > startedAt) return;
+    const tenantId = getCachedTenantId(entry.cacheKey, item.type, item.principalId);
+    if (!tenantId || tenantId.toLowerCase() !== item.tenantId?.toLowerCase()) return;
+    const items = replaceApprovalOverlay(entry.items, item, activeItem);
+    if (items.length !== entry.items.length || activeItem) {
+      await chrome.storage.local.set({ [DATA_CACHE_KEY]: {
+        ...cache, activeByTarget: { ...cache.activeByTarget, [item.type]: { ...entry, items } }
+      } });
+    }
+  });
 }
 
 export async function invalidateActiveCacheTargets(
@@ -669,6 +696,8 @@ function sanitizeCachedActivationItem(value: unknown, cacheKey?: string): Activa
     principalId,
     scopeLabel,
     status: value.status as ActivationItem["status"],
+    ...(value.status === "pendingApproval" && sanitizeIdentityString(value.pendingApprovalRequestId, 512)
+      ? { pendingApprovalRequestId: sanitizeIdentityString(value.pendingApprovalRequestId, 512) } : {}),
     ...(tenantId ? { tenantId } : {}),
     ...(sanitizeOptionalString(value.sourceScopeLabel) ? { sourceScopeLabel: sanitizeOptionalString(value.sourceScopeLabel) } : {}),
     ...(ASSIGNMENT_TYPES.has(String(value.activeAssignmentType)) ? { activeAssignmentType: value.activeAssignmentType as ActivationItem["activeAssignmentType"] } : {}),

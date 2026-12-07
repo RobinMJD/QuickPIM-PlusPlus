@@ -20,8 +20,16 @@ import {
 } from "../lib/activationIdentity";
 import type { ActivationItem, PopupRequestMode, QuickPimSettings, ReferenceDataCache } from "../lib/types";
 import type { RequestItemProgress } from "../lib/requestActivity";
+import { RefreshIcon } from "../components/RefreshIcon";
 
 const MAX_EXPIRY_TIMER_DELAY_MS = 2_147_000_000;
+
+export interface ApprovalRefreshState {
+  requestId: string;
+  checking: boolean;
+  message?: string;
+  error?: boolean;
+}
 
 export function RoleList({
   items,
@@ -41,6 +49,9 @@ export function RoleList({
   onActivationExpired,
   isRequestPending,
   getRequestProgress,
+  getApprovalRequestId,
+  getApprovalRefreshState,
+  onRefreshApproval,
   readonly = false
 }: {
   items: ActivationItem[];
@@ -60,6 +71,9 @@ export function RoleList({
   onActivationExpired?: (item: ActivationItem) => void;
   isRequestPending?: (item: ActivationItem) => boolean;
   getRequestProgress?: (item: ActivationItem) => RequestItemProgress | undefined;
+  getApprovalRequestId?: (item: ActivationItem) => string | undefined;
+  getApprovalRefreshState?: (item: ActivationItem) => ApprovalRefreshState | undefined;
+  onRefreshApproval?: (item: ActivationItem, requestId: string) => Promise<void>;
   readonly?: boolean;
 }) {
   const [activeNow, setActiveNow] = useState(() => Date.now());
@@ -123,6 +137,11 @@ export function RoleList({
         const actionState = getRowActionState(item);
         const itemMode = actionState.mode;
         const requestProgress = getRequestProgress?.(item);
+        const approvalRequestId = !readonly ? getApprovalRequestId?.(item) : undefined;
+        const approvalRefresh = getApprovalRefreshState?.(item);
+        const approvalFeedback = approvalRefresh && (!approvalRequestId || approvalRequestId === approvalRefresh.requestId)
+          ? approvalRefresh : undefined;
+        const rowId = `role-row-${getActivationItemIdentity(item)}`;
         const requestPending = Boolean(requestProgress || isRequestPending?.(item));
         const isActionable = !readonly && !requestPending && actionState.selectable && Boolean(itemMode);
         const isSelectable = Boolean(isActionable && (!requestMode || requestMode === itemMode));
@@ -186,9 +205,39 @@ export function RoleList({
                   {usage.activationCount}
                 </span>
               ) : null}
-              <span className={`badge status-badge ${requestPending ? "request-pending" : statusBadgeClass}`} title={requestProgress?.label || statusTitle}>
-                {requestProgress?.label || (requestPending ? "request in progress" : formatActivationItemStatusLabel(item))}
-              </span>
+              <div className="role-status-actions">
+                <span className={`badge status-badge ${requestPending ? "request-pending" : statusBadgeClass}`} title={requestProgress?.label || statusTitle}>
+                  {requestProgress?.label || (requestPending ? "request in progress" : approvalRequestId ? "Awaiting approval" : formatActivationItemStatusLabel(item))}
+                </span>
+                {approvalRequestId && onRefreshApproval ? (
+                  <button
+                    type="button"
+                    className={`btn icon-btn approval-refresh-button ${approvalFeedback?.checking ? "spinning" : ""}`}
+                    aria-label={`Refresh approval status for ${displayName}`}
+                    title="Refresh approval status"
+                    aria-disabled={approvalFeedback?.checking || undefined}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      if (approvalFeedback?.checking) return;
+                      const button = event.currentTarget;
+                      const hadFocus = document.activeElement === button;
+                      void onRefreshApproval(item, approvalRequestId).then(() => requestAnimationFrame(() => {
+                        if (!hadFocus || button.isConnected || document.activeElement !== document.body) return;
+                        const row = document.getElementById(rowId);
+                        (row?.querySelector<HTMLElement>("input:not(:disabled)") || row
+                          || document.querySelector<HTMLElement>('[aria-label="Filter roles"]'))?.focus();
+                      }));
+                    }}
+                  >
+                    <RefreshIcon />
+                  </button>
+                ) : null}
+              </div>
+              {approvalFeedback ? (
+                <span className={`approval-refresh-feedback${approvalFeedback.error ? " error" : ""}`} role="status">
+                  {approvalFeedback.checking ? "Checking approval…" : approvalFeedback.message}
+                </span>
+              ) : null}
               {shouldShowRemainingActivationTime(item, showRemainingActivationTime) && item.activeUntil ? (
                 <RemainingActivationTime activeUntil={item.activeUntil} onExpired={handleActivationExpired} />
               ) : null}
@@ -202,13 +251,14 @@ export function RoleList({
         );
 
         if (!isActionable) {
-          return <div className={`role-row readonly ${statusRowClass}`} key={item.id} title={rowTitle}>{body}</div>;
+          return <div className={`role-row readonly ${statusRowClass}`} key={item.id} id={rowId} tabIndex={-1} title={rowTitle}>{body}</div>;
         }
 
         return (
           <div
             className={`role-row selectable ${selected ? "selected" : ""} ${!isSelectable ? "disabled" : ""} ${statusRowClass}`}
             key={item.id}
+            id={rowId}
             onClick={() => isSelectable && onToggle?.(item.id)}
             onKeyDown={(event) => {
               if (event.target !== event.currentTarget || (event.key !== "Enter" && event.key !== " ")) return;

@@ -27,6 +27,7 @@ export type QuickPimMessage =
   | { action: "getActivationSnapshot"; targets?: AccessSetupTarget[]; detail?: "core" | "full" }
   | { action: "enrichActivationPolicies"; items: ActivationItem[] }
   | { action: "refreshTrackedRequests"; requestIds?: string[] }
+  | { action: "refreshApprovalStatus"; requestId: string; item: ActivationItem }
   | { action: "clearTrackedRequests" }
   | { action: "restoreTrackedRequests"; store: TrackedPimRequestStore }
   | { action: "restoreSettingsBackup"; settings: QuickPimSettings; store: TrackedPimRequestStore }
@@ -214,6 +215,14 @@ export function validateQuickPimMessage(message: unknown): QuickPimMessage {
     return {
       action: "refreshTrackedRequests",
       requestIds: sanitizeRequestIds(message.requestIds)
+    };
+  }
+
+  if (message.action === "refreshApprovalStatus") {
+    return {
+      action: "refreshApprovalStatus",
+      requestId: sanitizeSingleRequestId(message.requestId),
+      item: validateActivationItem(message.item, "pendingApproval")
     };
   }
 

@@ -364,6 +364,7 @@ export function mergeEligibleWithActive(
       ? {
           ...item,
           status: activeItem.status,
+          pendingApprovalRequestId: activeItem.pendingApprovalRequestId,
           activeAssignmentType: activeItem.activeAssignmentType || item.activeAssignmentType,
           activeFrom: activeItem.activeFrom,
           activeUntil: activeItem.activeUntil || item.activeUntil,

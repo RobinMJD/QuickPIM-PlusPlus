@@ -1344,6 +1344,48 @@ body.dark-mode .field-clear-button:focus-visible {
   text-align: right;
 }
 
+.role-status-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 4px;
+}
+
+.approval-refresh-button.icon-btn {
+  width: 26px;
+  min-width: 26px;
+  min-height: 26px;
+  flex: 0 0 26px;
+}
+
+.approval-refresh-button .button-icon {
+  width: 14px;
+  height: 14px;
+}
+
+.approval-refresh-feedback {
+  max-width: 148px;
+  overflow-wrap: anywhere;
+  color: #475569;
+  font-size: 11px;
+}
+
+.approval-refresh-feedback:empty {
+  display: none;
+}
+
+.approval-refresh-feedback.error {
+  color: #b91c1c;
+}
+
+body.dark-mode .approval-refresh-feedback {
+  color: #b5c5d9;
+}
+
+body.dark-mode .approval-refresh-feedback.error {
+  color: #fca5a5;
+}
+
 .remaining-activation-time {
   color: #15803d;
   font-size: 10px;

@@ -829,7 +829,125 @@ test("regression: background polling confirms approval from an assignment while 
   expect((await evidence()).harness.writes).toHaveLength(1);
 });
 
+test("refreshes one approval from its row without refreshing the popup or other requests", async ({}, info) => {
+  const page = await popup();
+  await page.getByRole("tab", { name: "PIM Groups", exact: true }).click();
+  expect((await start(page, items.slice(0, 2))).success).toBe(true);
+  await release(true);
+
+  const row = page.locator(".role-row").filter({ hasText: items[0].displayName });
+  const other = page.locator(".role-row").filter({ hasText: items[1].displayName });
+  const check = row.getByRole("button", { name: `Refresh approval status for ${items[0].displayName}` });
+  await expect(check).toBeVisible();
+  await expect(other.getByRole("button", { name: /Refresh approval status/ })).toBeVisible();
+  await expect.poll(async () => (await evidence()).operations[0]?.state).toBe("complete");
+  await expect(page.locator(".refresh-button")).not.toHaveClass(/spinning/);
+  const requestId = (await evidence()).harness.writes.find((write) => write.groupId === "group-a")?.testId;
+  expect(requestId).toBeTruthy();
+  await worker.evaluate(async (requestId) => {
+    const { requestTestHarness: harness } = await chrome.storage.local.get("requestTestHarness");
+    await chrome.storage.local.set({ requestTestHarness: {
+      ...harness, staleApproval: true, approvalCheck: { requestId, hold: true, reads: [] }
+    } });
+  }, requestId);
+  await check.focus();
+  await check.press("Enter");
+  await expect(check).toHaveAttribute("aria-disabled", "true");
+  await expect(row.getByRole("status")).toHaveText("Checking approval…");
+  await expect(other.getByRole("button", { name: /Refresh approval status/ })).toBeEnabled();
+  await expect(page.locator(".refresh-button")).not.toHaveClass(/spinning/);
+  await page.screenshot({ path: info.outputPath("approval-refresh-in-progress.png") });
+  await worker.evaluate(async () => {
+    const { requestTestHarness: harness } = await chrome.storage.local.get("requestTestHarness");
+    await chrome.storage.local.set({ requestTestHarness: {
+      ...harness, approvalCheck: { ...harness.approvalCheck, hold: false }, confirmedGroups: ["group-a"]
+    } });
+  });
+  await expect(row).toContainText("PIM active");
+  await expect(row.getByRole("checkbox")).toBeFocused();
+  await expect(check).toHaveCount(0);
+  await expect(other).toContainText("Awaiting approval");
+  await expect(page.locator(".refresh-button")).not.toHaveClass(/spinning/);
+  const reads = await worker.evaluate(async () => (await chrome.storage.local.get("requestTestHarness")).requestTestHarness.approvalCheck.reads);
+  expect(reads).toEqual([
+    `/v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleRequests/${requestId}`,
+    "/v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleInstances?groupId eq 'group-a'"
+  ]);
+  expect((await evidence()).harness.writes).toHaveLength(2);
+});
+
+test("checks and retries a portal-discovered approval without removing another pending row", async () => {
+  const page = await popup();
+  await page.getByRole("tab", { name: "PIM Groups", exact: true }).click();
+  await worker.evaluate(async () => {
+    const { requestTestHarness: harness } = await chrome.storage.local.get("requestTestHarness");
+    await chrome.storage.local.set({ requestTestHarness: { ...harness, portalApprovalStatus: "PendingApproval", approvalCheck: { requestId: "portal-0", fail: true, reads: [] } } });
+  });
+  await page.locator(".refresh-button").click();
+  const row = page.locator(".role-row").filter({ hasText: items[0].displayName });
+  const other = page.locator(".role-row").filter({ hasText: items[1].displayName });
+  const check = row.getByRole("button", { name: /Refresh approval status/ });
+  await expect(check).toBeVisible();
+  await expect(other.getByRole("button", { name: /Refresh approval status/ })).toBeVisible();
+  await check.click();
+  await expect(row.getByRole("status")).toContainText("Approval endpoint temporarily unavailable");
+  await expect(check).toBeEnabled();
+  await worker.evaluate(async () => {
+    const { requestTestHarness: harness } = await chrome.storage.local.get("requestTestHarness");
+    await chrome.storage.local.set({ requestTestHarness: { ...harness, approvalCheck: { ...harness.approvalCheck, fail: false } } });
+  });
+  await check.click();
+  await expect(row.getByRole("status")).toContainText("Still awaiting approval");
+  await expect(check).toBeEnabled();
+  await worker.evaluate(async () => {
+    const { requestTestHarness: harness } = await chrome.storage.local.get("requestTestHarness");
+    await chrome.storage.local.set({ requestTestHarness: { ...harness, portalApprovalStatus: "Denied", approvalCheck: { ...harness.approvalCheck, fail: false } } });
+  });
+  await check.click();
+  await expect(row.getByRole("status")).toContainText("Denied");
+  await expect(row.getByRole("checkbox")).toBeEnabled();
+  await expect(check).toHaveCount(0);
+  await expect(other).toContainText("Awaiting approval");
+  expect((await evidence()).harness.writes).toHaveLength(0);
+});
+
 for (const [type, itemIndex] of [["directoryRole", 2], ["azureRole", 3]] as const) {
+  test(`refreshes the approval on a ${type} row without loading other role sources`, async () => {
+    const item = items[itemIndex];
+    const now = Date.now();
+    const pending = createTrackedPimRequest({
+      item, tenantId: tenant, action: "activate", requestId: "approval-test",
+      payload: { status: "PendingApproval" }, requestedAt: new Date(now - 60_000).toISOString(), now
+    })!;
+    await worker.evaluate(async (pending) => {
+      const { requestTestHarness: harness } = await chrome.storage.local.get("requestTestHarness");
+      await chrome.storage.local.set({
+        "quickPimRequests.v1": { version: 1, requests: [pending] },
+        requestTestHarness: { ...harness, approvalReadFailure: pending.itemType,
+          extensionSource: { ...pending, activeFrom: new Date(Date.now() - 15_000).toISOString(), activeUntil: new Date(Date.now() + 3600_000).toISOString() }
+        }
+      });
+    }, pending);
+    const page = await popup();
+    await page.getByRole("tab", { name: type === "directoryRole" ? "Entra Roles" : "Azure Roles", exact: true }).click();
+    const row = page.locator(".role-row").filter({ hasText: item.displayName });
+    const check = row.getByRole("button", { name: /Refresh approval status/ });
+    await expect(check).toBeVisible();
+    await worker.evaluate(async () => {
+      const { requestTestHarness: harness } = await chrome.storage.local.get("requestTestHarness");
+      await chrome.storage.local.set({ requestTestHarness: { ...harness, approvalCheck: { requestId: "approval-test", reads: [] } } });
+    });
+    await check.click();
+    await expect(row).toContainText("PIM active");
+    const reads = await worker.evaluate(async () => (await chrome.storage.local.get("requestTestHarness")).requestTestHarness.approvalCheck.reads);
+    expect(reads).toHaveLength(2);
+    expect(reads[0]).toMatch(/\/roleAssignmentScheduleRequests\/approval-test$/);
+    expect(reads[1]).toMatch(type === "directoryRole"
+      ? /roleAssignmentScheduleInstances\?.*directoryScopeId eq '\/administrativeUnits\/unit-a'/
+      : /^\/subscriptions\/sub-a\/providers\/Microsoft\.Authorization\/roleAssignmentScheduleInstances\?asTarget\(\)$/);
+    expect((await evidence()).harness.writes).toHaveLength(0);
+  });
+
   test(`background confirms a ${type} approval when another Microsoft read fails`, async () => {
     const item = items[itemIndex];
     const now = Date.now();
@@ -904,7 +1022,33 @@ function installOfflineMicrosoft() {
       return json({ id, ...body, status, ...(body.properties ? { properties: { ...body.properties, status } } : {}) }, 201);
     }
     if (["graph.microsoft.com", "management.azure.com"].includes(url.hostname)) {
-      const harness = (await chrome.storage.local.get("requestTestHarness")).requestTestHarness;
+      let harness = (await chrome.storage.local.get("requestTestHarness")).requestTestHarness;
+      if (harness?.approvalCheck) {
+        const direct = url.pathname.toLowerCase().endsWith(`assignmentschedulerequests/${harness.approvalCheck.requestId}`);
+        if (direct || harness.approvalCheck.reads.length) {
+          serial = serial.then(async () => {
+            const latest = (await chrome.storage.local.get("requestTestHarness")).requestTestHarness;
+            const filter = url.searchParams.get("$filter");
+            latest.approvalCheck.reads.push(url.pathname + (filter ? `?${filter}` : ""));
+            await chrome.storage.local.set({ requestTestHarness: latest });
+          });
+          await serial;
+        }
+        if (direct) {
+          while (harness.approvalCheck.hold) {
+            await new Promise((resolve) => setTimeout(resolve, 25));
+            harness = (await chrome.storage.local.get("requestTestHarness")).requestTestHarness;
+          }
+          if (harness.approvalCheck.fail) return json({ error: { message: "Approval endpoint temporarily unavailable." } }, 503);
+        }
+      }
+      if (harness?.portalApprovalStatus && url.pathname.includes("/privilegedAccess/group/assignmentScheduleRequests")) {
+        const pending = harness.items.filter((item: ActivationItem) => item.type === "pimGroup").map((item: ActivationItem, index: number) => ({
+          ...item, id: `portal-${index}`, status: index === 0 ? harness.portalApprovalStatus : "PendingApproval",
+          action: "selfActivate", createdDateTime: new Date(Date.now() - 60_000).toISOString()
+        }));
+        return json(url.pathname.includes("/portal-") ? pending.find((item: ActivationItem) => url.pathname.endsWith(`/${item.id}`)) : { value: pending });
+      }
       if (harness?.approvalReadFailure === "directoryRole" && url.pathname.includes("/roleManagement/directory/roleAssignmentScheduleRequests")) {
         return json({ error: { message: "Request listing temporarily unavailable." } }, 503);
       }

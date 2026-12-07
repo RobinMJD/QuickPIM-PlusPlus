@@ -7,6 +7,7 @@ import {
   STALE_ELIGIBLE_CACHE_TTL_MS,
   getTargetEntriesFromCache,
   loadDataCache,
+  replaceApprovalOverlay,
   mergeTargetEntries,
   saveDataCache,
   splitActivationResultByTarget,
@@ -108,9 +109,11 @@ import {
 import { RequestActivity, useRequestActivity } from "../components/RequestActivity";
 import { getRequestItemProgress, getRequestResultVisibleUntil, getRequestRowProgress, POPUP_RESULT_NOTICE_MS, type RequestProgressResolver } from "../lib/requestActivity";
 import { requestOperationMatchesIdentity } from "../lib/requestOperations";
+import { isEndedActivationRequestStatus, trackedRequestMatchesItem, trackedRequestStatusLabel } from "../lib/requestTracking";
 import { TOKEN_STORAGE_KEYS } from "../lib/tokenStorage";
 import type { QuickPimMessage } from "../lib/messages";
-import { RoleList } from "./RoleList";
+import { RoleList, type ApprovalRefreshState } from "./RoleList";
+import { RefreshIcon } from "../components/RefreshIcon";
 import { SmartProgressPanel } from "../components/SmartProgressPanel";
 import {
   advanceOperationProgress,
@@ -132,6 +135,7 @@ import type {
   AccessSetupTarget,
   ActivationSnapshot,
   ActivationItem,
+  ApprovalStatusResult,
   QuickPimBundle,
   QuickPimFeature,
   QuickPimDataCache,
@@ -144,7 +148,8 @@ import type {
   PortalTokenRefreshResult,
   SortDirection,
   SortMode,
-  TokenStatus
+  TokenStatus,
+  TrackedPimRequestStatus
 } from "../lib/types";
 
 interface ActivationFailureNotice {
@@ -374,7 +379,12 @@ function PopupApp() {
   const activationRequestInFlight = useRef(false);
   const submissionIdRef = useRef<string | undefined>(undefined);
   const requestActivity = useRequestActivity();
+  const pendingApprovalRequests = useMemo(() => requestActivity.tracked.filter((request) =>
+    request.action === "activate" && request.status === "pendingApproval"), [requestActivity.tracked]);
   const refreshedOperations = useRef(new Set<string>());
+  const refreshedApprovals = useRef(new Map<string, TrackedPimRequestStatus | "checking">());
+  const [approvalRefreshes, setApprovalRefreshes] = useState<Record<string, ApprovalRefreshState>>({});
+  const approvalChecksInFlight = useRef(new Set<string>());
   const selectedIdsRef = useRef(selectedIds);
   const requestModeRef = useRef(requestMode);
   const selectionIdentityRef = useRef(selectionIdentity);
@@ -907,15 +917,75 @@ function PopupApp() {
     const completed = requestActivity.operations.filter((operation) => {
       if (!operation.response || !requestOperationMatchesIdentity(operation, identityContext)
         || getRequestResultVisibleUntil(operation, requestActivity.tracked) - POPUP_RESULT_NOTICE_MS < Date.now() - 60_000) return false;
-      const key = `${operation.id}:${operation.items?.map((item) => getRequestItemProgress(operation, item, requestActivity.tracked).label).join("|")}`;
-      if (refreshedOperations.current.has(key)) return false;
-      refreshedOperations.current.add(key);
-      return true;
+      const needsRefresh = (operation.items || []).map((item) => {
+        const progress = getRequestItemProgress(operation, item, requestActivity.tracked);
+        const key = `${operation.id}:${item.itemId}:${progress.label}`;
+        if (refreshedOperations.current.has(key)) return false;
+        refreshedOperations.current.add(key);
+        const scopedStatus = progress.trackedId && refreshedApprovals.current.get(progress.trackedId);
+        return scopedStatus !== "checking" && (!scopedStatus || scopedStatus !== progress.status);
+      });
+      return needsRefresh.some(Boolean);
     });
     if (!completed.length) return;
     const targets = [...new Set(completed.flatMap((operation) => operation.targets))];
     void refresh({ force: true, showLoading: false, suppressMessage: true, targets }).catch(() => undefined);
   }, [requestActivity.operations, requestActivity.tracked, hasActivationDataLoaded, identityContext.tenantId, identityContext.principalId]);
+
+  function getApprovalRequestId(item: ActivationItem): string | undefined {
+    const progress = requestProgressForItem(item);
+    if (progress?.status === "pendingApproval") {
+      return pendingApprovalRequests.find((request) => request.id === progress.trackedId
+        && trackedRequestMatchesItem(request, item))?.requestId;
+    }
+    if (item.status === "active" || progress) return undefined;
+    return item.pendingApprovalRequestId || pendingApprovalRequests.find((request) => trackedRequestMatchesItem(request, item))?.requestId;
+  }
+
+  function approvalRefreshKey(item: ActivationItem): string {
+    return JSON.stringify([getActivationItemIdentity(item), item.principalId.toLowerCase()]);
+  }
+
+  async function checkApprovalStatus(item: ActivationItem, requestId: string): Promise<void> {
+    const key = approvalRefreshKey(item);
+    if (approvalChecksInFlight.current.has(key)) return;
+    approvalChecksInFlight.current.add(key);
+    const tracked = requestActivity.tracked.find((request) => request.requestId === requestId && trackedRequestMatchesItem(request, item));
+    if (tracked) refreshedApprovals.current.set(tracked.id, "checking");
+    const identityAtStart = getIdentityContext(tokenStatusRef.current);
+    const isSameAccount = () => {
+      const current = getIdentityContext(tokenStatusRef.current);
+      return current.tenantId === identityAtStart.tenantId && current.principalId === identityAtStart.principalId && !current.mismatch;
+    };
+    setApprovalRefreshes((current) => ({ ...current, [key]: { requestId, checking: true } }));
+    try {
+      const result = await sendMessage<ApprovalStatusResult>({
+        action: "refreshApprovalStatus", requestId, item: { ...item, status: "pendingApproval", raw: undefined }
+      }, { timeoutMs: 30_000, timeoutMessage: "This approval check timed out. Try again." });
+      if (tracked) refreshedApprovals.current.set(tracked.id, result.status);
+      if (!isSameAccount()) return;
+      if (result.activeItem || isEndedActivationRequestStatus(result.status)) {
+        setActiveItems((current) => replaceApprovalOverlay(current, { ...item, pendingApprovalRequestId: requestId }, result.activeItem));
+      }
+      setApprovalRefreshes((current) => ({ ...current, [key]: {
+        requestId, checking: false,
+        message: result.activeItem ? undefined : result.status === "pendingApproval" ? "Still awaiting approval."
+          : result.status === "active" ? "Approved. Waiting for the active assignment."
+            : `Request status: ${trackedRequestStatusLabel(result.status)}.`
+      } }));
+      await requestActivity.reload();
+    } catch (error) {
+      if (tracked) refreshedApprovals.current.delete(tracked.id);
+      if (isSameAccount()) setApprovalRefreshes((current) => ({ ...current, [key]: {
+        requestId, checking: false, message: sanitizeErrorMessage(error) || "Couldn’t check approval status.", error: true
+      } }));
+    } finally {
+      approvalChecksInFlight.current.delete(key);
+      setApprovalRefreshes((current) => current[key]?.checking ? {
+        ...current, [key]: { requestId, checking: false }
+      } : current);
+    }
+  }
 
   const visibleEligibleItems = useMemo(() => {
     const term = search.trim().toLowerCase();
@@ -2402,6 +2472,9 @@ function PopupApp() {
             <RoleList
               items={visibleEligibleItems}
               getRequestProgress={requestProgressForItem}
+              getApprovalRequestId={getApprovalRequestId}
+              getApprovalRefreshState={(item) => approvalRefreshes[approvalRefreshKey(item)]}
+              onRefreshApproval={checkApprovalStatus}
               settings={settings}
               referenceData={referenceData}
               selectedIds={selectedIds}
@@ -3170,17 +3243,6 @@ function ActivationBar(props: {
         </div>
       ) : null}
     </section>
-  );
-}
-
-function RefreshIcon() {
-  return (
-    <svg viewBox="0 0 24 24" aria-hidden="true" className="button-icon">
-      <path d="M20 6v5h-5" />
-      <path d="M4 18v-5h5" />
-      <path d="M18.2 9A7 7 0 0 0 6.7 6.7L4 9" />
-      <path d="M5.8 15a7 7 0 0 0 11.5 2.3L20 15" />
-    </svg>
   );
 }
 

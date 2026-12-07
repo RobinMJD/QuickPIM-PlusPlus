@@ -1,6 +1,10 @@
 # QuickPIM++ Security Review
 
-Reviewed for v2.18.23.
+Reviewed for v2.19.0.
+
+## v2.19.0 Per-request Approval Refresh
+
+The approval control reads the selected request with the matching tenant and principal. When needed, it checks active assignments in the matching group or role scope and updates the corresponding row. Unrelated requests and assignments retain their existing state. The control uses the existing Microsoft API permissions and does not submit a new PIM request. The development-only WebSocket dependency was updated to address [GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr).
 
 ## v2.18.23 Request and Data Integrity Review
 

@@ -245,9 +245,7 @@ export function reconcileTrackedRequestWithActiveAssignments(
   if (!needsActiveAssignmentReconciliation(request, now)) return request;
   const wasActive = getEffectiveTrackedRequestStatus(request, now) === "active";
 
-  const matches = activeItems.filter((item) => trackedRequestMatchesActiveItem(request, item)
-    && (wasActive || isNewActiveAssignmentForRequest(request, item, now)));
-  const activeItem = matches.length === 1 ? matches[0] : undefined;
+  const activeItem = findTrackedRequestActiveAssignment(request, activeItems, now);
   if (activeItem) {
     const candidate = {
       ...request,
@@ -283,6 +281,15 @@ export function reconcileTrackedRequestWithActiveAssignments(
     nextCheckAt: visibilityExpired ? undefined : new Date(now + ACTIVE_ASSIGNMENT_RECHECK_MS).toISOString(),
     lastError: visibilityExpired ? undefined : "Waiting for the active assignment to become visible."
   }, now) || request;
+}
+
+export function findTrackedRequestActiveAssignment(
+  request: TrackedPimRequest, activeItems: ActivationItem[], now = Date.now()
+): ActivationItem | undefined {
+  const wasActive = getEffectiveTrackedRequestStatus(request, now) === "active";
+  const matches = activeItems.filter((item) => trackedRequestMatchesActiveItem(request, item)
+    && (wasActive || isNewActiveAssignmentForRequest(request, item, now)));
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 export function needsActiveAssignmentReconciliation(request: TrackedPimRequest, now = Date.now()): boolean {
@@ -567,6 +574,10 @@ export function isTrackedRequestPendingStatus(status: TrackedPimRequestStatus): 
   return status === "submitted" || status === "pendingApproval" || status === "provisioning";
 }
 
+export function isEndedActivationRequestStatus(status: TrackedPimRequestStatus): boolean {
+  return ["denied", "failed", "canceled", "expired", "completed"].includes(status);
+}
+
 export function getEffectiveTrackedRequestStatus(
   request: TrackedPimRequest,
   now = Date.now()
@@ -816,17 +827,16 @@ function sanitizeTrackedRequest(value: unknown, now = Date.now()): TrackedPimReq
 }
 
 export function trackedRequestMatchesActiveItem(request: TrackedPimRequest, item: ActivationItem): boolean {
-  if (item.type !== request.itemType || item.status !== "active" || item.activeAssignmentType === "assigned") {
-    return false;
-  }
-  if (!request.tenantId || !item.tenantId || normalizeIdentifier(request.tenantId) !== normalizeIdentifier(item.tenantId)) {
-    return false;
-  }
-  if (!request.principalId || !item.principalId || normalizeIdentifier(request.principalId) !== normalizeIdentifier(item.principalId)) {
+  if (item.status !== "active" || item.activeAssignmentType === "assigned") {
     return false;
   }
   if (request.targetScheduleId && ![item.assignmentScheduleId, item.assignmentScheduleInstanceId]
     .some((id) => resourceIdentifiersMatch(request.targetScheduleId, id))) return false;
+  return trackedRequestMatchesItem(request, item);
+}
+
+export function trackedRequestMatchesItem(request: TrackedPimRequest, item: ActivationItem): boolean {
+  if (item.type !== request.itemType || !trackedRequestMatchesTokenIdentity(request, item)) return false;
   if (item.type === "directoryRole") {
     return resourceIdentifiersMatch(request.roleDefinitionId, item.roleDefinitionId)
       && normalizeResourcePath(request.directoryScopeId || "/") === normalizeResourcePath(item.directoryScopeId);

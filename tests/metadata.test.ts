@@ -54,7 +54,7 @@ describe("versioning and extension manifest", () => {
     const popupSource = readFileSync(resolve("src/popup/main.tsx"), "utf8");
     expect(popupSource).not.toContain("style={{");
     expect(popupSource).not.toContain("refreshTrackedRequests");
-    expect(popupSource).not.toContain("requestTracking");
+    expect(popupSource).not.toMatch(/\b(?:loadTrackedRequests|mutateTrackedRequests|saveTrackedRequests|REQUEST_TRACKING_KEY)\b/u);
   });
 
   test("keeps build-only tooling out of production dependencies", () => {

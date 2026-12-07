@@ -39,6 +39,7 @@ import {
 import {
   invalidateActiveCacheTargets,
   loadDataCache,
+  saveApprovalOverlay,
   saveDataCache,
   splitActivationResultByTarget,
   updateCacheFromTargetResults
@@ -62,6 +63,7 @@ import {
   EXPIRY_REMINDER_RETRY_DELAY_MS,
   clearTrackedRequests,
   createTrackedPimRequest,
+  findTrackedRequestActiveAssignment,
   getDueTrackedRequests,
   getActivationRequestItemStatus,
   getEffectiveTrackedRequestStatus,
@@ -70,11 +72,13 @@ import {
   getTrackedExpiryReminderDecision,
   getTrackedRequestActiveCacheInvalidationTargets,
   isTrackedRequestPending,
+  isEndedActivationRequestStatus,
   loadTrackedRequests,
   markTrackedRequestCheckFailure,
   reconcileTrackedRequestWithActiveAssignments,
   needsActiveAssignmentReconciliation,
   mergeTrackedRequestCheck,
+  normalizeTrackedRequestStatus,
   reconcileCompletedDeactivations,
   trackedRequestIsContinuationOf,
   mergeRestoredTrackedRequests,
@@ -83,6 +87,7 @@ import {
   reconcileTrackedExtensionSources,
   trackedRequestMatchesValidatedToken,
   trackedRequestMatchesActiveItem,
+  trackedRequestMatchesItem,
   trackedRequestStatusLabel,
   updateTrackedRequestFromPayload,
   upsertTrackedRequests,
@@ -219,6 +224,7 @@ import {
 } from "./lib/browserSync";
 import type {
   ActivationItem,
+  ApprovalStatusResult,
   ActivationDataResult,
   ActivationRequest,
   ActivationResult,
@@ -1024,6 +1030,135 @@ async function reconcileDiscoveredActiveAssignments(items: ActivationItem[]): Pr
   await Promise.all([updateTrackedRequestBadge(store), scheduleTrackedRequestMaintenance(store, settings)]);
 }
 
+async function refreshApprovalStatus(item: ActivationItem, requestId: string): Promise<ApprovalStatusResult> {
+  const startedAt = Date.now();
+  const [tokens, store] = await Promise.all([getStoredTokens(), loadTrackedRequests()]);
+  const tokenKind = item.type === "azureRole" ? "azureManagement" : "graph";
+  const token = getTokenForActivation(tokens, item, tokenKind);
+  const validation = token && validateCapturedToken(token, tokenKind);
+  if (!token || !validation || !validation.ok
+    || !item.tenantId || item.tenantId.toLowerCase() !== String(validation.decoded.tid).toLowerCase()
+    || item.principalId.toLowerCase() !== String(validation.decoded.oid).toLowerCase()) {
+    throw new Error("Open Role Access to reconnect the Microsoft account for this request.");
+  }
+
+  const tracked = store.requests.find((request) => request.action === "activate"
+    && request.requestId.toLowerCase() === requestId.toLowerCase() && trackedRequestMatchesItem(request, item));
+  const previous = tracked && getEffectiveTrackedRequestStatus(tracked);
+  const approvalItem = { ...item, pendingApprovalRequestId: requestId };
+  if (previous && isEndedActivationRequestStatus(previous)) {
+    await saveApprovalOverlay(approvalItem, undefined, startedAt);
+    return { status: previous };
+  }
+  // A click can race a background check that already resolved the request.
+  if (!tracked && item.pendingApprovalRequestId !== requestId) {
+    throw new Error("The approval request is no longer available.");
+  }
+
+  const requestRead = await fetchJson<Record<string, unknown>>(getApprovalRequestUrl(item, requestId), token)
+    .then((payload) => ({ payload, error: undefined }), (error: unknown) => ({ payload: undefined, error }));
+  const payload = requestRead.payload;
+  const rawStatus = payload && (typeof payload.status === "string" ? payload.status
+    : (payload.properties as { status?: unknown } | undefined)?.status);
+  const usablePayload = typeof rawStatus === "string" && rawStatus.trim() ? payload : undefined;
+  const original = tracked || (usablePayload && discoverApprovalRequest(item, requestId, usablePayload, startedAt));
+  if (!original) {
+    throw requestRead.error || new Error("Microsoft hasn’t returned the status of this approval request yet.");
+  }
+
+  const now = Date.now();
+  const updated = usablePayload ? updateTrackedRequestFromPayload(original, usablePayload, now) : original;
+  const status = getEffectiveTrackedRequestStatus(updated, now);
+  const shouldCheckAssignment = ["active", "submitted", "pendingApproval", "provisioning", "unknown", "statusUnavailable"].includes(status);
+  let activeItem: ActivationItem | undefined;
+  let result = updated;
+  if (shouldCheckAssignment) {
+    // Approval and assignment visibility are separate. Use the actual schedule
+    // instance before enabling the row's Disable action.
+    const instances = await getApprovalAssignmentInstances(item, token).catch((error: unknown) => {
+      if (!usablePayload && previous !== "active") throw requestRead.error || error;
+      return [];
+    });
+    const pending = { ...updated, status: "provisioning" as const };
+    const checkedAt = Date.now();
+    const observed = findTrackedRequestActiveAssignment(pending, attachTenantIdentity(instances, token), checkedAt);
+    if (observed) {
+      activeItem = {
+        ...item, status: "active", pendingApprovalRequestId: undefined,
+        activeAssignmentType: observed.activeAssignmentType,
+        activeFrom: observed.activeFrom, activeUntil: observed.activeUntil,
+        assignmentScheduleId: observed.assignmentScheduleId,
+        assignmentScheduleInstanceId: observed.assignmentScheduleInstanceId
+      };
+      result = reconcileTrackedRequestWithActiveAssignments(pending, [observed], checkedAt, false);
+    } else if (status === "active" && previous !== "active") {
+      result = { ...pending, nextCheckAt: new Date(checkedAt + 30_000).toISOString() };
+    } else if (!usablePayload && previous !== "active") {
+      throw requestRead.error || new Error("Microsoft hasn’t returned the status of this approval request yet.");
+    }
+  }
+
+  if (activeItem || isEndedActivationRequestStatus(result.status)) await saveApprovalOverlay(approvalItem, activeItem, startedAt);
+  if (tracked) {
+    const persisted = await mutateTrackedRequests((current) => ({
+      version: 1,
+      requests: current.requests.map((request) => request.id === tracked.id ? mergeTrackedRequestCheck(request, result) : request)
+    }));
+    const final = persisted.requests.find((request) => request.id === tracked.id);
+    if (final && final.status !== tracked.status) {
+      runBestEffort(loadSettings().then((settings) =>
+        notifyTrackedRequestChanges({ version: 1, requests: [tracked] }, { version: 1, requests: [final] }, settings, now)));
+    }
+  }
+  return { status: result.status, activeItem };
+}
+
+function getApprovalRequestUrl(item: ActivationItem, requestId: string): string {
+  const id = encodePathSegment(requestId.split("/").filter(Boolean).at(-1) || "");
+  if (item.type === "pimGroup") {
+    return graphApiUrl(`/v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleRequests/${id}`);
+  }
+  if (item.type === "directoryRole") {
+    return graphApiUrl(`/v1.0/roleManagement/directory/roleAssignmentScheduleRequests/${id}`);
+  }
+  return azureManagementUrl(`${getSafeTrackedAzureScope(item.scope)}/providers/Microsoft.Authorization/roleAssignmentScheduleRequests/${id}?api-version=2020-10-01`);
+}
+
+function discoverApprovalRequest(
+  item: ActivationItem, requestId: string, payload: Record<string, unknown>, now: number
+): TrackedPimRequest | undefined {
+  if (item.type === "azureRole" || typeof payload.action !== "string"
+    || !isSelfActivateRequest({ action: payload.action })
+    || getResponseIdentifier(payload)?.toLowerCase() !== requestId.toLowerCase()
+    || typeof payload.createdDateTime !== "string") return undefined;
+  const requestItem = item.type === "directoryRole" ? normalizeDirectoryRole(payload as DirectoryRoleApi)
+    : normalizePimGroup(payload as PimGroupApi);
+  const request = createTrackedPimRequest({
+    item: requestItem, tenantId: item.tenantId, requestedAt: payload.createdDateTime,
+    action: "activate", requestId, payload, now
+  });
+  return request && trackedRequestMatchesItem(request, item) ? request : undefined;
+}
+
+async function getApprovalAssignmentInstances(item: ActivationItem, token: string): Promise<ActivationItem[]> {
+  if (item.type === "pimGroup") {
+    const filter = new URLSearchParams({ "$filter": `groupId eq '${escapeODataString(item.groupId)}'` });
+    return getActivePimGroupInstanceItems(await fetchAllPages<PimGroupApi>(
+      graphApiUrl(`/v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleInstances?${filter}`), token
+    ), {}, {});
+  }
+  if (item.type === "directoryRole") {
+    const filter = new URLSearchParams({
+      "$filter": `principalId eq '${escapeODataString(item.principalId)}' and roleDefinitionId eq '${escapeODataString(item.roleDefinitionId)}' and directoryScopeId eq '${escapeODataString(item.directoryScopeId)}'`
+    });
+    return getDirectoryRoleActiveInstanceItems(await fetchAllPages<DirectoryRoleApi>(
+      graphApiUrl(`/v1.0/roleManagement/directory/roleAssignmentScheduleInstances?${filter}`), token
+    ), {}, {});
+  }
+  const scope = { scope: getSafeTrackedAzureScope(item.scope), displayName: item.scopeLabel };
+  return (await getActiveAzureRolesForScopes(token, [scope], undefined, false)).items;
+}
+
 function markRequestsWaitingForMatchingToken(
   requests: TrackedPimRequest[],
   token: string | undefined,
@@ -1595,6 +1730,11 @@ async function handleMessage(message: ReturnType<typeof validateQuickPimMessage>
       return enrichActivationPolicies(message.items);
     case "refreshTrackedRequests":
       return runTrackedRequestMaintenance(message.requestIds, true);
+    case "refreshApprovalStatus": {
+      const check = refreshApprovalStatus(message.item, message.requestId);
+      runBestEffort(check);
+      return check;
+    }
     case "clearTrackedRequests": {
       const store = await clearTrackedRequests();
       await clearTrackedRequestNotifications();
@@ -3978,7 +4118,9 @@ function getDirectoryRolePendingRequestItems(
             policyRequirements[(namedRole.roleDefinition?.id || "").toLowerCase()] ||
             policyRequirements[(namedRole.roleDefinition?.templateId || "").toLowerCase()]
         ),
-        status
+        status,
+        ...(normalizeTrackedRequestStatus(role.status, "activate") === "pendingApproval"
+          ? { pendingApprovalRequestId: sanitizeResponseIdentifier(role.id || "") } : {})
       };
     });
 }
@@ -4322,7 +4464,9 @@ function getPimGroupPendingRequestItems(
       const groupPolicy = policyRequirements[item.groupId];
       return {
         ...applyActivationRequirements(item, groupPolicy?.[item.accessId] || groupPolicy?.default),
-        status: "pendingApproval" as const
+        status: "pendingApproval" as const,
+        ...(normalizeTrackedRequestStatus(request.status, "activate") === "pendingApproval"
+          ? { pendingApprovalRequestId: sanitizeResponseIdentifier(request.id || "") } : {})
       };
     });
 }
@@ -4647,7 +4791,8 @@ async function getActiveAzureRoles(azureManagementToken: string, signal?: AbortS
 async function getActiveAzureRolesForScopes(
   azureManagementToken: string,
   scopes: AzureRoleScope[],
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  enrichRoleDefinitions = true
 ): Promise<AzureRoleLoadResult> {
   const now = Date.now();
   const roleGroups = await mapWithConcurrencySettled(
@@ -4687,12 +4832,9 @@ async function getActiveAzureRolesForScopes(
   );
 
   assertAtLeastOneAzureScopeSucceeded(roleGroups, "active Azure roles");
+  const items = roleGroups.flatMap((group) => group.status === "fulfilled" ? group.value : []);
   return {
-    items: await applyAzureRoleDefinitionMetadata(
-      dedupeItems(roleGroups.flatMap((group) => (group.status === "fulfilled" ? group.value : []))),
-      azureManagementToken,
-      signal
-    ),
+    items: enrichRoleDefinitions ? await applyAzureRoleDefinitionMetadata(dedupeItems(items), azureManagementToken, signal) : items,
     warnings: getAzureScopeWarnings(roleGroups, scopes)
   };
 }
