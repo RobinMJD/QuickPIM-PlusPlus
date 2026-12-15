@@ -72,12 +72,12 @@ export async function loadRequestOperations(
       readStorageValue(legacyStorage, LEGACY_REQUEST_OPERATIONS_SESSION_KEY),
       readStorageValue(storage, LEGACY_REQUEST_OPERATIONS_SESSION_KEY)
     ]);
-    const migrated = sanitizeRequestOperations([
-      ...operations,
-      ...sanitizeRequestOperations(legacySession, now),
-      ...sanitizeRequestOperations(legacyLocal, now)
-    ], now);
-    if (JSON.stringify(migrated) !== JSON.stringify(operations) || legacySession !== undefined || legacyLocal !== undefined) {
+    if (legacySession !== undefined || legacyLocal !== undefined) {
+      const migrated = sanitizeRequestOperations([
+        ...operations,
+        ...sanitizeRequestOperations(legacySession, now),
+        ...sanitizeRequestOperations(legacyLocal, now)
+      ], now);
       operations = await mutateOperations(storage, now, (current) => mergeOperations(current, migrated));
       await Promise.all([
         legacyStorage.remove(LEGACY_REQUEST_OPERATIONS_SESSION_KEY).catch(() => undefined),
@@ -316,6 +316,7 @@ export async function completeRequestOperation(
       state: uncertain ? "uncertain" : followUpPending ? "running" : "complete",
       response,
       resumePayload: undefined,
+      waitingForAccess: undefined,
       updatedAt: now,
       revision: (operation.revision || 0) + 1,
       ...(uncertain || followUpPending ? {} : { terminalAt: now })
@@ -333,7 +334,8 @@ export async function failRequestOperation(
 }
 
 export async function setRequestOperationAccessWait(id: string, waiting: boolean): Promise<void> {
-  await mutateOperations(chrome.storage.local, Date.now(), (current) => current.map((operation) => operation.id === id
+  await mutateOperations(chrome.storage.local, Date.now(), (current) => current.map((operation) =>
+    operation.id === id && operation.resumePayload && (operation.state === "running" || operation.state === "uncertain")
     ? { ...operation, waitingForAccess: waiting, updatedAt: Date.now(), revision: (operation.revision || 0) + 1 } : operation));
 }
 
@@ -406,10 +408,10 @@ export function sanitizeRequestOperations(value: unknown, now = Date.now()): Req
 export function selectNextRequestOperation(
   operations: RequestOperationRecord[],
   excludedIds: ReadonlySet<string> = new Set(),
-  identity: { tenantId?: string; principalId?: string } = {}
+  identity?: { tenantId?: string; principalId?: string }
 ): RequestOperationRecord | undefined {
   const available = operations.filter((operation) =>
-    !excludedIds.has(operation.id) && requestOperationMatchesIdentity(operation, identity));
+    !excludedIds.has(operation.id) && (!identity || requestOperationMatchesIdentity(operation, identity)));
   const terminal = available
     .filter((operation) => operation.state === "complete" || operation.state === "error")
     .sort(compareOperationAge)[0];
@@ -496,6 +498,8 @@ function sanitizeRequestOperation(value: unknown, now: number): RequestOperation
   const itemIds = [...new Set(rawItemIds.map((itemId) => normalizeOperationItemIdentity(itemId, tenantId)))];
   const principalId = sanitizeOptionalId(value.principalId);
   const response = sanitizeActivationResponse(value.response);
+  const resumePayload = sanitizeResumePayload(value, itemIds);
+  const ticketInfo = sanitizeTicketInfo(value.ticketInfo);
   const items = sanitizeRequestOperationItems(value.items, itemIds, startedAt, tenantId, principalId, response, now);
   if (items.length !== itemIds.length) return undefined;
   return {
@@ -521,16 +525,16 @@ function sanitizeRequestOperation(value: unknown, now: number): RequestOperation
       ? { durationHours: value.durationHours }
       : {}),
     ...(typeof value.justification === "string" ? { justification: value.justification.slice(0, 1_000) } : {}),
-    ...(sanitizeTicketInfo(value.ticketInfo) ? { ticketInfo: sanitizeTicketInfo(value.ticketInfo) } : {}),
+    ...(ticketInfo ? { ticketInfo } : {}),
     ...(typeof value.bundleName === "string" ? { bundleName: value.bundleName.slice(0, 80) } : {}),
     ...(typeof value.sourceInstallationId === "string" ? { sourceInstallationId: value.sourceInstallationId.slice(0, 80) } : {}),
     ...(typeof value.sourceDeviceName === "string" ? { sourceDeviceName: value.sourceDeviceName.slice(0, 60) } : {}),
     revision: clampRevision(value.revision),
     ...(value.kind === "extension" ? { kind: "extension" as const } : {}),
-    ...(value.waitingForAccess === true ? { waitingForAccess: true } : {}),
+    ...(!terminal && value.waitingForAccess === true ? { waitingForAccess: true } : {}),
     ...(typeof value.scheduledStartAt === "string" && Number.isFinite(Date.parse(value.scheduledStartAt)) ? { scheduledStartAt: value.scheduledStartAt } : {}),
     ...(typeof value.sourceRequestId === "string" ? { sourceRequestId: value.sourceRequestId.slice(0, 512) } : {}),
-    ...(sanitizeResumePayload(value, itemIds) ? { resumePayload: sanitizeResumePayload(value, itemIds) } : {}),
+    ...(resumePayload ? { resumePayload } : {}),
     ...(response ? { response } : {}),
     ...(typeof value.error === "string" ? { error: value.error.slice(0, 1_000) } : {})
   };
@@ -774,11 +778,14 @@ function tenantBoundariesMatch(left: string | undefined, right: string | undefin
 
 export function requestOperationMatchesIdentity(
   operation: RequestOperationRecord,
-  identity: { tenantId?: string; principalId?: string }
+  identity: { tenantId?: string; principalId?: string; mismatch?: boolean }
 ): boolean {
-  if (identity.tenantId && !tenantBoundariesMatch(operation.tenantId, identity.tenantId)) return false;
-  if (identity.principalId && !tenantBoundariesMatch(operation.principalId, identity.principalId)) return false;
-  return true;
+  if (identity.mismatch || !identity.tenantId || !identity.principalId) return false;
+  return tenantBoundariesMatch(operation.tenantId, identity.tenantId)
+    && tenantBoundariesMatch(operation.principalId, identity.principalId)
+    && !operation.items?.some((item) =>
+      (item.tenantId && !tenantBoundariesMatch(item.tenantId, identity.tenantId))
+      || (item.principalId && !tenantBoundariesMatch(item.principalId, identity.principalId)));
 }
 
 function normalizeOperationItemIdentity(itemId: string, tenantId?: string): string {

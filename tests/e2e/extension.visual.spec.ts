@@ -1,3 +1,4 @@
+import { extensionChannel } from "./extensionChannel";
 import { chromium, expect, test, type BrowserContext, type Page, type Worker } from "@playwright/test";
 import path from "node:path";
 
@@ -8,7 +9,7 @@ let serviceWorker: Worker;
 test.beforeEach(async () => {
   const extensionPath = path.resolve("dist");
   context = await chromium.launchPersistentContext("", {
-    channel: "chromium",
+    channel: extensionChannel,
     headless: true,
     args: [`--disable-extensions-except=${extensionPath}`, `--load-extension=${extensionPath}`]
   });
@@ -27,23 +28,23 @@ test("popup stays within its fixed viewport and supports a keyboard selection fl
   await expect(page.getByRole("heading", { name: "QuickPIM++" })).toBeVisible();
   const row = page.locator(".role-row.selectable").first();
   await expect(row).toBeVisible();
-  const idleFooter = page.locator(".activation-footer-actions");
-  const idleFooterHeight = await idleFooter.evaluate((element) => element.getBoundingClientRect().height);
-  await expect(idleFooter).toHaveCSS("justify-content", "flex-end");
-  const idleSettings = idleFooter.getByRole("button", { name: "Settings" });
-  await expect(idleSettings).toBeVisible();
-  await expect.poll(() => idleSettings.evaluate((element) => element.getBoundingClientRect().right)).toBeGreaterThan(500);
-  await row.focus();
+  const settings = page.getByRole("button", { name: "Settings", exact: true });
+  await expect(settings).toBeInViewport({ ratio: 1 });
+  await expect(page.locator(".selection-footer")).toHaveCount(0);
+  await page.keyboard.press("/");
+  await expect(page.getByLabel("Filter roles")).toBeFocused();
+  await row.getByRole("checkbox").focus();
   await page.keyboard.press("Space");
-  await expect(page.getByRole("button", { name: /Continue with 1 selected/i })).toBeVisible();
-  const selectedSettings = page.locator(".activation-footer-actions").getByRole("button", { name: "Settings" });
-  await expect(selectedSettings).toBeVisible();
-  await expect.poll(() => selectedSettings.evaluate((element) => element.getBoundingClientRect().right)).toBeGreaterThan(500);
+  await expect(page.getByRole("button", { name: "Review activation" })).toBeVisible();
+  await expect(page.locator(".selection-info")).toContainText("1 selected");
+  await expect(settings).toBeVisible();
+  await expect.poll(() => settings.evaluate((element) => element.getBoundingClientRect().right)).toBeGreaterThan(500);
+  const selectedFooterHeight = await page.locator(".selection-footer").evaluate((element) => element.clientHeight);
 
   const geometry = await page.evaluate(() => {
     const content = document.querySelector<HTMLElement>(".content");
-    const footer = document.querySelector<HTMLElement>(".activation-bar");
-    const activeFilter = document.querySelector<HTMLElement>(".active-filter-switch");
+    const footer = document.querySelector<HTMLElement>(".selection-footer");
+    const activeFilter = document.querySelector<HTMLElement>(".access-filters label");
     const shell = document.querySelector<HTMLElement>(".app-shell");
     if (content) content.scrollTop = content.scrollHeight;
     return {
@@ -72,9 +73,9 @@ test("popup stays within its fixed viewport and supports a keyboard selection fl
     expect(geometry.footerBottom).toBeCloseTo(geometry.shellBottom || geometry.viewportHeight, 0);
   }
 
-  await page.getByRole("button", { name: /Continue with 1 selected/i }).click();
+  await page.getByRole("button", { name: "Review activation" }).click();
   const backButton = page.getByRole("button", { name: "Back to role selection" });
-  const activateButton = page.getByRole("button", { name: "Activate 1 selected" });
+  const activateButton = page.getByRole("button", { name: "Activate 1 item" });
   const saveButton = page.getByRole("button", { name: "Save justification" });
   const justification = page.locator(".justification-textarea");
   await expect(backButton).toBeVisible();
@@ -87,11 +88,11 @@ test("popup stays within its fixed viewport and supports a keyboard selection fl
       return { top: rect.top, height: rect.height };
     })
   );
-  expect(reviewActionBoxes).toHaveLength(4);
+  expect(reviewActionBoxes).toHaveLength(2);
   expect(new Set(reviewActionBoxes.map((box) => box.top)).size).toBe(1);
   expect(new Set(reviewActionBoxes.map((box) => box.height)).size).toBe(1);
-  await expect(page.locator(".activation-review-actions")).toHaveJSProperty("clientHeight", idleFooterHeight);
-  await expect(justification).toHaveCSS("height", "58px");
+  await expect(page.locator(".activation-review-actions")).toHaveJSProperty("clientHeight", selectedFooterHeight);
+  await expect(justification).toHaveCSS("height", "70px");
   await activateButton.click();
   const validationError = page.locator(".dismissible-message").filter({ hasText: "Enter a justification" });
   await expect(validationError).toBeVisible();
@@ -106,10 +107,12 @@ test("popup stays within its fixed viewport and supports a keyboard selection fl
   await expect(validationError).toBeHidden();
   await justification.fill("Draft retained while reviewing roles");
   await backButton.click();
-  await expect(page.getByRole("button", { name: /Continue with 1 selected/i })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Review activation" })).toBeVisible();
   await expect(row.locator('input[type="checkbox"]')).toBeChecked();
-  await page.getByRole("button", { name: /Continue with 1 selected/i }).click();
+  await page.getByRole("button", { name: "Review activation" }).click();
   await expect(justification).toHaveValue("Draft retained while reviewing roles");
+  await expect(page.locator(".justification-picker-list")).toBeHidden();
+  await page.getByText("Saved reasons", { exact: true }).click();
   await expect(page.getByRole("tab", { name: "History" })).toHaveAttribute("aria-selected", "true");
   await expect(page.getByRole("tabpanel", { name: "Justification history" })).toContainText("Recent visual reason");
   await expect(page.getByRole("tabpanel", { name: "Justification history" })).not.toContainText("Saved visual reason");
@@ -118,7 +121,7 @@ test("popup stays within its fixed viewport and supports a keyboard selection fl
   await expect(page.getByRole("tabpanel", { name: "Saved justifications" })).not.toContainText("Recent visual reason");
   await page.getByRole("tab", { name: "History" }).click();
   await page.evaluate(() => {
-    const toolbar = document.querySelector<HTMLElement>(".toolbar");
+    const toolbar = document.querySelector<HTMLElement>(".popup-notices");
     if (!toolbar) throw new Error("Popup toolbar is missing.");
     const progress = document.createElement("section");
     progress.className = "activation-progress-panel refresh-progress-panel smart-progress-panel";
@@ -128,7 +131,7 @@ test("popup stays within its fixed viewport and supports a keyboard selection fl
       <p class="progress-detail">Sending activation request</p>
       <span class="progress-track"><span class="progress-fill" style="width: 30%"></span></span>
     `;
-    toolbar.before(progress);
+    toolbar.append(progress);
   });
   const reviewGeometry = await page.evaluate(() => {
     const shell = document.querySelector<HTMLElement>(".app-shell");
@@ -174,7 +177,7 @@ test("account details stay within the popup and keep copyable values on one line
   await seedPopupIdentity(serviceWorker);
   const page = await openExtensionPage("popup.html", { width: 520, height: 600 });
 
-  const accountButton = page.getByLabel("Show Microsoft account details");
+  const accountButton = page.getByLabel(/Microsoft account and access/);
   const closedColors = await accountButton.evaluate((element) => ({
     color: getComputedStyle(element).color,
     background: getComputedStyle(element).backgroundColor
@@ -189,9 +192,10 @@ test("account details stay within the popup and keep copyable values on one line
   expect(openColors).not.toEqual(closedColors);
   await expect(panel.locator(".account-detail-value")).toHaveText([
     "admin@contoso.onmicrosoft.com",
-    "tenant-visual"
+    "tenant-visual",
+    "principal-visual"
   ]);
-  await expect(panel.locator(".account-copy-button")).toHaveCount(2);
+  await expect(panel.locator(".account-copy-button")).toHaveCount(3);
 
   const geometry = await panel.evaluate((element) => {
     const rect = element.getBoundingClientRect();
@@ -206,50 +210,31 @@ test("account details stay within the popup and keep copyable values on one line
   });
   expect(geometry.left).toBeGreaterThanOrEqual(0);
   expect(geometry.right).toBeLessThanOrEqual(geometry.viewportWidth);
-  expect(geometry.valueWhiteSpace).toEqual(["nowrap", "nowrap"]);
-  expect(geometry.valueFits).toEqual([true, true]);
+  expect(geometry.valueWhiteSpace).toEqual(["nowrap", "nowrap", "nowrap"]);
+  expect(geometry.valueFits).toEqual([true, true, true]);
   await page.locator(".brand").click();
   await expect(panel).toBeHidden();
   await testInfo.attach("popup-account-details", { body: await page.screenshot(), contentType: "image/png" });
   await page.close();
 });
 
-test("bundle cards stay compact while settings remain pinned at the bottom", async ({}, testInfo) => {
+test("bundle review shows named targets, effective parameters and pinned navigation", async ({}, testInfo) => {
   await seedPopupRole(serviceWorker);
   const page = await openExtensionPage("popup.html", { width: 520, height: 600 });
-  await page.getByRole("tab", { name: "Bundles" }).click();
-
+  await page.getByRole("button", { name: "Bundles", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Visual privileged bundle" })).toBeVisible();
-  await expect(page.getByText("Application Administrator with a deliberately long visual regression name", { exact: true })).toBeVisible();
-  await expect(page.getByText("2 hours", { exact: true })).toBeVisible();
-  await expect(page.getByText("Validate the visual regression environment", { exact: true })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Load selection" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Activate now as-is" })).toBeVisible();
-
-  const geometry = await page.evaluate(() => {
-    const shell = document.querySelector<HTMLElement>(".app-shell");
-    const bundleList = document.querySelector<HTMLElement>(".bundle-list");
-    const card = document.querySelector<HTMLElement>(".bundle-card");
-    const footer = document.querySelector<HTMLElement>(".bundle-tab-footer");
-    const settingsButton = document.querySelector<HTMLElement>(".bundle-settings-button");
-    return {
-      listHeight: bundleList?.getBoundingClientRect().height,
-      listMaxHeight: bundleList ? getComputedStyle(bundleList).maxHeight : undefined,
-      listOverflowY: bundleList ? getComputedStyle(bundleList).overflowY : undefined,
-      cardHeight: card?.getBoundingClientRect().height,
-      footerBottom: footer?.getBoundingClientRect().bottom,
-      shellBottom: shell?.getBoundingClientRect().bottom,
-      settingsButtonHeight: settingsButton?.getBoundingClientRect().height
-    };
-  });
-  expect(geometry.listHeight).toBeLessThanOrEqual(390);
-  expect(geometry.listMaxHeight).toBe("390px");
-  expect(geometry.listOverflowY).toBe("auto");
-  expect(geometry.cardHeight).toBeLessThan(250);
-  expect(geometry.footerBottom).toBeCloseTo(geometry.shellBottom || 600, 0);
-  expect(geometry.settingsButtonHeight).toBeLessThanOrEqual(30);
+  await expect(page.locator(".bundle-target")).toContainText("Application Administrator");
+  await expect(page.locator(".bundle-parameters")).toContainText("2 hours");
+  await expect(page.locator(".bundle-parameters")).toContainText("Validate the visual regression environment");
+  await expect(page.getByRole("button", { name: "Review bundle" })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "Activate now" })).toBeEnabled();
+  await expect(page.locator(".bundle-list")).toHaveCSS("overflow-y", "auto");
+  await expect(page.locator(".bundle-card")).toBeInViewport({ ratio: 1 });
+  await expect(page.getByRole("button", { name: "Manage bundles" })).toBeInViewport({ ratio: 1 });
   await assertNoHorizontalOverflow(page);
   await testInfo.attach("popup-bundles", { body: await page.screenshot(), contentType: "image/png" });
+  await page.getByRole("button", { name: "Back to access" }).click();
+  await expect(page.getByLabel("Filter roles")).toBeVisible();
   await page.close();
 });
 
@@ -270,25 +255,19 @@ test("settings navigation and diagnostics remain aligned at desktop and compact 
 });
 
 test("settings pages follow the user-journey information architecture", async ({}, testInfo) => {
+  await context.setOffline(true);
   await seedPopupIdentity(serviceWorker);
   const page = await openExtensionPage("settings.html#display", { width: 1280, height: 900 });
   await expect(page.getByRole("heading", { name: "Popup & Appearance" })).toBeVisible();
-  await expect(page.locator(".settings-nav-heading")).toHaveText([
-    "Overview",
-    "Access",
-    "Personalization",
-    "Activation",
-    "Review",
-    "Data & Support",
-    "Product"
-  ]);
-  await expect(page.locator(".settings-nav button")).toHaveCount(13);
-  await expect(page.getByText("Enabled tabs", { exact: true })).toBeVisible();
+  await expect(page.locator(".settings-nav-heading")).toHaveText(["Workspace", "Preferences", "Support"]);
+  await expect(page.locator(".settings-nav button")).toHaveCount(10);
+  await expect(page.locator(".settings-nav button[aria-current=page]")).toHaveText("Appearance");
+  await expect(page.getByText("Sources and bundles", { exact: true })).toBeVisible();
   await expect(page.getByText("Refresh behavior", { exact: true })).toBeVisible();
 
-  await page.getByRole("button", { name: "Role Access", exact: true }).click();
+  await page.getByRole("button", { name: "Access", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Role Access" })).toBeVisible();
-  await expect(page.getByText("Enabled tabs", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("Sources and bundles", { exact: true })).toHaveCount(0);
   await expect(page.getByText("Refresh behavior", { exact: true })).toHaveCount(0);
   await expect(page.getByText("Access status & recovery", { exact: true })).toBeVisible();
   const contextValue = page.locator(".access-identity-value");
@@ -313,16 +292,16 @@ test("settings pages follow the user-journey information architecture", async ({
   expect(compactContextGeometry.scrollWidth).toBeLessThanOrEqual(compactContextGeometry.clientWidth);
   await page.setViewportSize({ width: 1280, height: 900 });
 
-  await page.getByRole("button", { name: "Browser Sync", exact: true }).click();
+  await page.getByRole("button", { name: "Data & sync", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Browser Sync" })).toBeVisible();
   await expect(page.getByText("Native sync is unavailable for this installation")).toBeVisible();
   await assertNoHorizontalOverflow(page);
 
-  await page.getByRole("button", { name: "Reset QuickPIM++", exact: true }).click();
+  await page.getByRole("button", { name: "Reset", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Reset QuickPIM++" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Open Backup & Restore" })).toBeVisible();
 
-  await page.getByRole("button", { name: "Activation & Notifications", exact: true }).click();
+  await page.getByRole("button", { name: "Requests", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Activation & Notifications" })).toBeVisible();
   await expect(page.getByLabel("Default activation duration")).toBeVisible();
   await expect(page.getByLabel("Default PIM extension duration")).toBeVisible();
@@ -332,11 +311,16 @@ test("settings pages follow the user-journey information architecture", async ({
 
   await page.setViewportSize({ width: 720, height: 800 });
   await assertNoHorizontalOverflow(page);
-  await expect(page.getByRole("button", { name: "About", exact: true })).toBeVisible();
+  const compact = page.getByRole("combobox", { name: "Settings page" });
+  await expect(compact).toBeVisible();
+  await compact.selectOption("about");
+  await expect(page.getByRole("button", { name: "Show changelog" })).toBeVisible();
+  await expect(page.locator(".changelog-list")).toHaveCount(0);
   await page.close();
 });
 
 test("saved and recent justifications align and recent reasons are copyable", async ({}, testInfo) => {
+  await context.setOffline(true);
   await seedPopupRole(serviceWorker);
   const page = await openExtensionPage("settings.html#justifications", { width: 1000, height: 720 });
 
@@ -363,18 +347,24 @@ test("settings semantic surfaces remain distinct in light and dark modes", async
   await setDarkMode(page, false);
   await page.reload();
   await expect(page.getByRole("heading", { name: "Popup & Appearance" })).toBeVisible();
-  const themeSwitch = page.getByRole("switch", { name: "Dark mode" });
-  await expect(themeSwitch).toHaveAttribute("aria-checked", "false");
-  await expect(themeSwitch.getByText("Light mode")).toBeVisible();
-  await expect(themeSwitch.getByText("Dark mode")).toBeVisible();
+  const light = page.getByRole("radio", { name: "Light mode" });
+  const dark = page.getByRole("radio", { name: "Dark mode" });
+  await expect(light).toBeChecked();
+  await expect(dark).not.toBeChecked();
+  await light.click();
+  await expect(light).toBeChecked();
   const lightColors = await readSettingsSurfaceColors(page);
   expect(lightColors.body).not.toBe(lightColors.panel);
   expect(lightColors.panel).not.toBe(lightColors.section);
   await assertNoHorizontalOverflow(page);
   await testInfo.attach("settings-light", { body: await page.screenshot(), contentType: "image/png" });
 
-  await setDarkMode(page, true);
+  await light.press("ArrowRight");
+  await expect(dark).toBeChecked();
+  await expect(page.locator(".workspace-preview.night")).toBeVisible();
+  await expect(page.locator(".autosave-status")).toContainText("Saved");
   await page.reload();
+  await expect(dark).toBeChecked();
   await expect(page.locator("body.dark-mode")).toBeVisible();
   const darkColors = await readSettingsSurfaceColors(page);
   expect(darkColors.body).not.toBe(darkColors.panel);
@@ -388,18 +378,32 @@ test("settings semantic surfaces remain distinct in light and dark modes", async
 });
 
 test("activity shows useful timestamps and a justification copy action", async ({}, testInfo) => {
+  await context.setOffline(true);
+  await seedPopupIdentity(serviceWorker);
   const page = await openExtensionPage("settings.html#activity", { width: 1000, height: 720 });
   await seedActivity(page);
   await page.reload();
 
-  await expect(page.getByRole("heading", { name: "Activity & Usage" })).toBeVisible();
-  const requestRow = page.getByRole("button", { name: /Exchange Administrator/ }).first();
+  await expect(page.getByRole("heading", { name: "Activity", exact: true })).toBeVisible();
+  const requestRow = page.locator(".request-row").filter({ hasText: "Exchange Administrator" });
   await expect(requestRow.locator("time")).toHaveText(/2026-07-20 \d{2}:\d{2}/);
   await requestRow.click();
   await expect(page.getByRole("complementary", { name: /Exchange Administrator request details/ })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Copy justification" })).toBeHidden();
+  await page.getByText("Show justification", { exact: true }).click();
   await expect(page.getByRole("button", { name: "Copy justification" })).toBeVisible();
   await assertNoHorizontalOverflow(page);
   await testInfo.attach("settings-activity", { body: await page.screenshot(), contentType: "image/png" });
+  await page.getByRole("searchbox", { name: "Search requests" }).fill("no matches expected");
+  await expect(page.getByRole("complementary")).toHaveCount(0);
+  await page.getByRole("searchbox", { name: "Search requests" }).fill("");
+  await expect(page.getByRole("complementary")).toHaveCount(0);
+  await page.setViewportSize({ width: 360, height: 720 });
+  await requestRow.click();
+  await expect(page.getByRole("button", { name: "Close request details" })).toBeInViewport();
+  await page.keyboard.press("Escape");
+  await expect(requestRow).toBeFocused();
+  await assertNoHorizontalOverflow(page);
   await page.close();
 });
 
@@ -535,11 +539,11 @@ async function setDarkMode(page: Page, darkMode: boolean): Promise<void> {
 
 async function readSettingsSurfaceColors(page: Page): Promise<{ body: string; panel: string; section: string }> {
   return await page.evaluate(() => {
-    const panel = document.querySelector<HTMLElement>(".settings-layout > div > .panel");
-    const section = document.querySelector<HTMLElement>(".preference-section");
+    const panel = document.querySelector<HTMLElement>(".workspace-preview");
+    const section = document.querySelector<HTMLElement>(".workspace-theme label:has(input:checked)");
     if (!panel || !section) throw new Error("Settings surfaces are missing.");
     return {
-      body: getComputedStyle(document.body).backgroundColor,
+      body: getComputedStyle(document.querySelector(".settings-nav")!).backgroundColor,
       panel: getComputedStyle(panel).backgroundColor,
       section: getComputedStyle(section).backgroundColor
     };

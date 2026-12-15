@@ -102,18 +102,16 @@ async function capturePopup(state) {
     await page.getByRole("heading", { name: "QuickPIM++" }).waitFor();
     await page.locator(".loading-state, .smart-progress-panel").waitFor({ state: "hidden", timeout: 15_000 }).catch(() => undefined);
 
-    if (state !== "bundles") {
-      await page.getByRole("tab", { name: "Entra Roles" }).click();
-    }
-
+    await page.locator(".role-row").first().waitFor();
     if (state === "activation") {
       await page.locator(".role-row.selectable").filter({ hasText: "Application Administrator" }).click();
-      await page.getByRole("button", { name: /Continue with 1 selected/i }).click();
+      await page.getByRole("button", { name: "Review activation" }).click();
       await page.locator(".justification-textarea").fill("Complete approved application access maintenance.");
+      await page.getByRole("heading", { name: "Review activation" }).click();
     } else if (state === "bundles") {
-      await page.getByRole("tab", { name: "Bundles" }).click();
+      await page.getByRole("button", { name: "Bundles", exact: true }).click();
     } else if (state === "active") {
-      await page.getByRole("switch", { name: "Show active PIM roles only" }).click();
+      await page.getByRole("checkbox", { name: "Active", exact: true }).click();
     }
 
     await page.locator(".app-shell").waitFor();
@@ -123,7 +121,7 @@ async function capturePopup(state) {
 
 async function captureSettings() {
   return withIsolatedExtensionPage("settings.html#appearance", { width: 1280, height: 800 }, async (page) => {
-    await page.getByRole("heading", { name: "Popup & Appearance" }).waitFor();
+    await page.getByRole("heading", { name: "Appearance" }).waitFor();
     await page.locator(".settings-layout").waitFor();
     return page.screenshot({ animations: "disabled" });
   });
@@ -134,6 +132,7 @@ async function withIsolatedExtensionPage(route, viewport, capture) {
   const context = await chromium.launchPersistentContext(profileDir, {
     channel: "chromium",
     headless: true,
+    offline: true,
     viewport,
     deviceScaleFactor: 2,
     args: [`--disable-extensions-except=${DIST_DIR}`, `--load-extension=${DIST_DIR}`]
@@ -175,10 +174,6 @@ async function seedDemoState(page) {
 
     const directoryScopes = "RoleAssignmentSchedule.ReadWrite.Directory RoleEligibilitySchedule.Read.Directory";
     const groupScopes = "PrivilegedAssignmentSchedule.ReadWrite.AzureADGroup PrivilegedEligibilitySchedule.Read.AzureADGroup";
-    const directoryCacheKey = `graphDirectory:${tenantId}:${principalId}:${directoryScopes.split(" ").sort().join(",")}`;
-    const groupCacheKey = `graphPimGroup:${tenantId}:${principalId}:${groupScopes.split(" ").sort().join(",")}`;
-    const azureCacheKey = `azure:${tenantId}:${principalId}:`;
-
     const directoryItem = (key, name, options = {}) => ({
       id: `directoryRole:${key}:/`,
       type: "directoryRole",
@@ -268,7 +263,8 @@ async function seedDemoState(page) {
     const activeDirectoryItems = [
       activeItem("global-reader", 2 * 60 * 60 * 1000 + 17 * 60 * 1000),
       activeItem("exchange-admin", 45 * 60 * 1000 + 12 * 1000),
-      activeItem("groups-admin", 6 * 60 * 1000 + 38 * 1000)
+      activeItem("groups-admin", 6 * 60 * 1000 + 38 * 1000),
+      { ...directoryItems[0], status: "pendingApproval", pendingApprovalRequestId: "demo-approval" }
     ];
 
     const entry = (items, cacheKey) => ({
@@ -317,11 +313,21 @@ async function seedDemoState(page) {
       azureManagementTokenTimestamp: now,
       azureManagementTokenSource: "portal"
     });
+    // Use the effective portal token for each source, including its capture time.
+    const { data: status } = await chrome.runtime.sendMessage({ action: "getTokenStatus" });
+    const key = (prefix, token) => {
+      const scopes = [...(token.grantedScopes || [])].sort((a, b) => a.localeCompare(b)).join(",");
+      return `${prefix}:${tenantId}:${principalId}:${scopes}:generation=${token.capturedAt}`;
+    };
+    const directoryCacheKey = key("graphDirectory", status.graphTargets.directoryRole);
+    const groupCacheKey = key("graphPimGroup", status.graphTargets.pimGroup);
+    const azureCacheKey = key("azure", status.azureManagement);
+    const scoped = (id) => `tenant:${tenantId}:${id}`;
     await chrome.storage.local.set({
       "quickPimSettings.v1": {
         version: 2,
         aliasesByItemId: {},
-        favoriteItemIds: ["directoryRole:application-admin:/", "directoryRole:conditional-access-admin:/"],
+        favoriteItemIds: [scoped("directoryRole:application-admin:/"), scoped("directoryRole:conditional-access-admin:/")],
         savedJustifications: ["Complete approved application access maintenance."],
         recentJustifications: [
           "Complete approved application access maintenance.",
@@ -331,21 +337,21 @@ async function seedDemoState(page) {
           {
             id: "bundle:application-release",
             name: "Application release administration",
-            itemIds: ["directoryRole:application-admin:/", "pimGroup:identity-operations:member"],
+            itemIds: [scoped("directoryRole:application-admin:/"), scoped("pimGroup:identity-operations:member")],
             defaultDurationHours: 2,
             defaultJustification: "Complete the approved production release."
           },
           {
             id: "bundle:identity-review",
             name: "Identity access review",
-            itemIds: ["directoryRole:global-reader:/", "pimGroup:access-package-reviewers:member"],
+            itemIds: [scoped("directoryRole:global-reader:/"), scoped("pimGroup:access-package-reviewers:member")],
             defaultDurationHours: 1,
             defaultJustification: "Review privileged identity access assignments."
           }
         ],
         usageStatsByItemId: {
-          "directoryRole:application-admin:/": { activationCount: 6, lastUsedAt: new Date(now - 86400000).toISOString() },
-          "directoryRole:conditional-access-admin:/": { activationCount: 3, lastUsedAt: new Date(now - 172800000).toISOString() }
+          [scoped("directoryRole:application-admin:/")]: { activationCount: 6, lastUsedAt: new Date(now - 86400000).toISOString() },
+          [scoped("directoryRole:conditional-access-admin:/")]: { activationCount: 3, lastUsedAt: new Date(now - 172800000).toISOString() }
         },
         activityHistory: [],
         activationHistory: [],
@@ -379,7 +385,13 @@ async function seedDemoState(page) {
         activeByTarget: {
           directoryRole: entry(activeDirectoryItems, directoryCacheKey),
           pimGroup: emptyEntry("pimGroup", groupCacheKey),
-          azureRole: emptyEntry("azureRole", azureCacheKey)
+          azureRole: entry([{
+            ...azureItems[0],
+            status: "scheduled",
+            pendingApprovalRequestId: "demo-scheduled",
+            activeFrom: new Date(now + 15 * 60_000).toISOString(),
+            activeUntil: new Date(now + 75 * 60_000).toISOString()
+          }], azureCacheKey)
         }
       }
     });

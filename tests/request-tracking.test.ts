@@ -1,4 +1,5 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
+import { MicrosoftApiError } from "../src/lib/microsoftApiError";
 import {
   EXPIRY_REMINDER_CATCH_UP_GRACE_MS,
   EXPIRY_REMINDER_RETRY_DELAY_MS,
@@ -7,7 +8,8 @@ import {
   REQUEST_TRACKING_MAX_DUE_PER_RUN,
   REQUEST_TRACKING_TTL_MS,
   createTrackedPimRequest,
-  getActivationRequestItemStatus,
+  getPendingActivationRequest,
+  getTrackedActivationRowState,
   getDueTrackedRequests,
   getEffectiveTrackedRequestStatus,
   getNextTrackedExpiryReminderTime,
@@ -15,7 +17,10 @@ import {
   getRequestTrackingMaintenanceTime,
   getTrackedExpiryReminderDecision,
   getTrackedRequestActiveCacheInvalidationTargets,
+  needsActiveAssignmentReconciliation,
+  SCHEDULE_START_CONFIRMATION_MS,
   markTrackedRequestCheckFailure,
+  readGraphTrackingPayloads,
   mutateTrackedRequests,
   normalizeTrackedRequestStatus,
   reconcileTrackedExtensionSources,
@@ -81,6 +86,37 @@ function createStorage(initial?: TrackedPimRequestStore) {
 }
 
 describe("tracked PIM requests", () => {
+  test("one due Graph request uses an ID read, while batches share one collection read", async () => {
+    const request = createRequest();
+    const direct = { id: request.requestId, principalId: request.principalId, status: "PendingApproval" };
+    const fetchOne = vi.fn(async () => direct);
+    const fetchCollection = vi.fn(async () => [direct, { ...direct, id: "request-2" }]);
+    expect(await readGraphTrackingPayloads([request], fetchOne, fetchCollection)).toEqual([direct]);
+    expect(fetchOne).toHaveBeenCalledTimes(1);
+    expect(fetchCollection).not.toHaveBeenCalled();
+    expect(await readGraphTrackingPayloads([request, createRequest({ requestId: "request-2" })], fetchOne, fetchCollection)).toHaveLength(2);
+    expect(fetchOne).toHaveBeenCalledTimes(1);
+    expect(fetchCollection).toHaveBeenCalledTimes(1);
+  });
+
+  test("falls back on invisible or mismatched Graph results without retrying throttled or failed reads", async () => {
+    const request = createRequest();
+    const direct = { id: request.requestId, principalId: request.principalId, status: "Granted" };
+    const collection = [{ ...direct, status: "PendingApproval" }];
+    const readCollection = vi.fn(async () => collection);
+    for (const payload of [{ ...direct, id: "another" }, { ...direct, principalId: "other" }, { ...direct, status: "" }]) {
+      expect(await readGraphTrackingPayloads([request], async () => payload, readCollection)).toEqual(collection);
+    }
+    for (const status of [403, 404]) {
+      expect(await readGraphTrackingPayloads([request], async () => { throw new MicrosoftApiError("Unavailable", status); }, readCollection)).toEqual(collection);
+    }
+    readCollection.mockClear();
+    for (const status of [401, 429, 503]) {
+      const error = new MicrosoftApiError("Unavailable", status);
+      await expect(readGraphTrackingPayloads([request], async () => { throw error; }, readCollection)).rejects.toBe(error);
+    }
+    expect(readCollection).not.toHaveBeenCalled();
+  });
   test("confirms an approved activation from the exact new active assignment despite a stale request status", () => {
     const pending = createRequest({ status: "pendingApproval", activeUntil: new Date(NOW + 4 * 3600_000).toISOString() });
     const active: ActivationItem = { ...directoryRole, status: "active", activeAssignmentType: "activated", assignmentScheduleId: "approved-schedule",
@@ -219,16 +255,46 @@ describe("tracked PIM requests", () => {
     expect(normalizeTrackedRequestStatus("Provisioned", "deactivate")).toBe("completed");
     expect(normalizeTrackedRequestStatus("AdminDenied", "activate")).toBe("denied");
     expect(normalizeTrackedRequestStatus("Revoked", "deactivate")).toBe("completed");
-    expect(getActivationRequestItemStatus("PendingProvisioning")).toBe("pendingApproval");
-    expect(getActivationRequestItemStatus("Accepted")).toBe("pendingApproval");
-    expect(getActivationRequestItemStatus("ScheduleCreated")).toBe("pendingApproval");
-    expect(getActivationRequestItemStatus("Provisioned")).toBe("active");
-    expect(getActivationRequestItemStatus("AdminDenied")).toBeUndefined();
-    expect(getActivationRequestItemStatus(undefined)).toBeUndefined();
+    for (const status of ["PendingProvisioning", "Accepted", "ScheduleCreated"]) {
+      expect(getPendingActivationRequest({ action: "selfActivate", status })?.status).toBe("pendingApproval");
+    }
+    for (const status of ["Provisioned", "AdminDenied", undefined]) {
+      expect(getPendingActivationRequest({ action: "selfActivate", status })).toBeUndefined();
+    }
     expect(trackedRequestStatusLabel("statusUnavailable")).toBe("Status unavailable");
 
     const active = createRequest({ status: "active", activeUntil: new Date(NOW - 1).toISOString() });
     expect(getEffectiveTrackedRequestStatus(active, NOW)).toBe("expired");
+  });
+
+  test("distinguishes a granted future start from pending approval and historical requests", () => {
+    const start = NOW + 180_000;
+    const activeFrom = new Date(start).toISOString();
+    const request = {
+      id: "portal-request", action: "selfActivate", status: "Granted",
+      createdDateTime: new Date(NOW - 3 * 86400_000).toISOString(), completedDateTime: activeFrom,
+      scheduleInfo: { startDateTime: activeFrom, expiration: { type: "afterDuration", duration: "PT8H" } }
+    };
+    for (const status of ["Granted", "Provisioned", "ScheduleCreated", "PendingProvisioning"]) {
+      expect(getPendingActivationRequest({ ...request, status }, NOW)).toEqual({
+        status: "scheduled", activeFrom, activeUntil: new Date(start + 8 * 3600_000).toISOString(),
+        pendingApprovalRequestId: request.id
+      });
+    }
+    expect(getPendingActivationRequest({ ...request, status: "PendingApproval" }, NOW)).toEqual({
+      status: "pendingApproval", pendingApprovalRequestId: request.id
+    });
+    for (const change of [{ isValidationOnly: true }, { action: "selfDeactivate" }, { status: "Denied" },
+      { status: "Canceled" }, { status: "Revoked" }, { scheduleInfo: { startDateTime: "invalid" } },
+      { scheduleInfo: { startDateTime: activeFrom, expiration: { endDateTime: activeFrom } } }]) {
+      expect(getPendingActivationRequest({ ...request, ...change }, NOW)).toBeUndefined();
+    }
+    expect(getPendingActivationRequest(request, start)?.status).toBe("scheduled");
+    expect(getPendingActivationRequest(request, start + 60_000)).toBeUndefined();
+    expect(getPendingActivationRequest(request, start + 9 * 3600_000)).toBeUndefined();
+    expect(getPendingActivationRequest({ ...request, status: "PendingProvisioning" }, start + 8 * 3600_000)).toBeUndefined();
+    expect(getPendingActivationRequest({ ...request, status: "ScheduleCreated",
+      scheduleInfo: { startDateTime: activeFrom, expiration: { endDateTime: activeFrom } } }, NOW)).toBeUndefined();
   });
 
   test("updates successful checks and stops unavailable tracking after the bounded window", () => {
@@ -495,7 +561,7 @@ describe("tracked PIM requests", () => {
     expect(resolved.nextCheckAt).toBeUndefined();
   });
 
-  test("keeps a future accepted continuation scheduled until its exact start", () => {
+  test("waits for assignment proof at a scheduled start, including after a browser restart", () => {
     const scheduled = createTrackedPimRequest({
       item: directoryRole,
       action: "activate",
@@ -517,12 +583,75 @@ describe("tracked PIM requests", () => {
       continuationOfRequestId: "request-1"
     });
     expect(getEffectiveTrackedRequestStatus(scheduled, Date.parse("2026-07-14T12:00:00.000Z"))).toBe("scheduled");
-    expect(getEffectiveTrackedRequestStatus(scheduled, Date.parse("2026-07-14T12:00:01.000Z"))).toBe("active");
+    const start = Date.parse(scheduled.activeFrom!);
+    const end = Date.parse(scheduled.activeUntil!);
+    expect(getEffectiveTrackedRequestStatus(scheduled, start)).toBe("provisioning");
+    expect(getTrackedActivationRowState(scheduled, start)).toMatchObject({
+      status: "scheduled", pendingApprovalRequestId: "future-request"
+    });
+    expect(needsActiveAssignmentReconciliation(scheduled, start - 1)).toBe(false);
+    expect(needsActiveAssignmentReconciliation(scheduled, start)).toBe(true);
+    const store = { version: 1 as const, requests: [scheduled] };
+    expect(getDueTrackedRequests(store, start - 1)).toEqual([]);
+    expect(getDueTrackedRequests(store, start)).toEqual([scheduled]);
+    expect(getDueTrackedRequests(store, start + 5 * 60_000)).toEqual([scheduled]);
+    expect(getPendingTrackedRequestCount(store, start)).toBe(1);
+    expect(getPendingTrackedRequestCount(store, end)).toBe(0);
+    expect(getEffectiveTrackedRequestStatus(scheduled, start + SCHEDULE_START_CONFIRMATION_MS)).toBe("statusUnavailable");
+    expect(getTrackedExpiryReminderDecision(scheduled, 15, end - 1)).toBeUndefined();
+    expect(getTrackedExpiryReminderDecision(scheduled, 15, end)).toBeUndefined();
+    expect(getNextTrackedExpiryReminderTime(store, 15, end)).toBeUndefined();
+    expect(getEffectiveTrackedRequestStatus(scheduled, end)).toBe("expired");
+    expect(getTrackedActivationRowState(scheduled, end)).toBeUndefined();
+    for (const status of ["Granted", "Provisioned", "PendingProvisioning"]) {
+      const refreshed = updateTrackedRequestFromPayload(scheduled, { status }, start);
+      expect(getEffectiveTrackedRequestStatus(refreshed, start)).toBe("provisioning");
+      expect(refreshed.nextCheckAt).toBe(new Date(start + 30_000).toISOString());
+      expect(getDueTrackedRequests({ version: 1, requests: [refreshed] }, start + 1_000)).toEqual([]);
+    }
+    const restored = sanitizeTrackedRequestStore(store, start + 10_000).requests[0];
+    const evidence = { ...directoryRole, status: "active" as const, activeAssignmentType: "activated" as const,
+      activeFrom: scheduled.activeFrom, activeUntil: scheduled.activeUntil, assignmentScheduleId: "granted" };
+    expect(reconcileTrackedRequestWithActiveAssignments(restored, [], start + 10_000)).toBe(restored);
+    for (const invalid of [{ activeAssignmentType: "assigned" as const }, { principalId: "other" },
+      { tenantId: "other" }, { activeFrom: new Date(start - 2_000).toISOString() }]) {
+      expect(reconcileTrackedRequestWithActiveAssignments(restored, [{ ...evidence, ...invalid }], start + 10_000)).toBe(restored);
+    }
+    const confirmed = reconcileTrackedRequestWithActiveAssignments(restored, [evidence], start + 10_000);
+    expect(confirmed).toMatchObject({ status: "active", completedAt: new Date(start + 10_000).toISOString(),
+      targetScheduleId: "granted", activeFrom: scheduled.activeFrom, activeUntil: scheduled.activeUntil });
+    expect(getTrackedActivationRowState(confirmed, start + 10_000)).toBeUndefined();
     expect(getRequestTrackingMaintenanceTime(
       { version: 1, requests: [scheduled] },
       { notificationsEnabled: false, expiryReminderMinutes: 15, now: NOW }
     )).toBe(Date.parse("2026-07-14T12:00:01.000Z"));
     expect(trackedRequestStatusLabel("scheduled")).toBe("Scheduled");
+  });
+
+  test("an approval check after a missed start cannot turn a grant into active access", () => {
+    const start = NOW + 2 * 3600_000;
+    const pending = createRequest({ activeFrom: new Date(start).toISOString() });
+    const acceptedLate = createTrackedPimRequest({
+      item: directoryRole, action: "activate", requestId: "delayed-response",
+      requestedAt: pending.requestedAt, scheduledStartAt: pending.activeFrom,
+      payload: { status: "Granted" }, durationHours: 1, now: start + 1
+    });
+    expect(acceptedLate!.status).toBe("scheduled");
+    expect(getEffectiveTrackedRequestStatus(acceptedLate!, start + 1)).toBe("provisioning");
+    expect(getTrackedActivationRowState(pending, NOW)).toEqual({ status: "pendingApproval", pendingApprovalRequestId: pending.requestId });
+    const delayed = updateTrackedRequestFromPayload(pending, { status: "Granted" }, start + 1);
+    expect(delayed.status).toBe("scheduled");
+    expect(getEffectiveTrackedRequestStatus(delayed, start + 1)).toBe("provisioning");
+    for (const status of ["Canceled", "Denied", "Failed"]) {
+      const ended = updateTrackedRequestFromPayload(delayed, { status }, start + 2);
+      expect(getTrackedActivationRowState(ended, start + 2)).toBeUndefined();
+      expect(needsActiveAssignmentReconciliation(ended, start + 2)).toBe(false);
+      expect(ended.nextCheckAt).toBeUndefined();
+      expect(mergeTrackedRequestCheck(ended, { ...delayed, updatedAt: new Date(start + 10).toISOString() })).toBe(ended);
+    }
+    const failure = markTrackedRequestCheckFailure(delayed, "Connection interrupted", start + 5);
+    expect(getEffectiveTrackedRequestStatus(failure, start + 5)).toBe("provisioning");
+    expect(getDueTrackedRequests({ version: 1, requests: [failure] }, start + 6)).toEqual([]);
   });
 
   test("allows a new continuation after the previous one is denied", () => {

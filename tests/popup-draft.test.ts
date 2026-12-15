@@ -14,6 +14,16 @@ import { REQUEST_OPERATIONS_LOCAL_KEY } from "../src/lib/requestOperations";
 const now = Date.parse("2026-06-12T12:00:00.000Z");
 
 describe("popup draft storage", () => {
+  test("retains filters without persisting an orphaned note or ticket", () => {
+    const result = sanitizePopupDraft({
+      updatedAt: now, tab: "all", selectedIds: [], requestMode: "activate", quickFilters: ["pending", "active", "pending"],
+      ticketNumber: "INC-123", ticketSystem: "Help desk", justification: "Private incident details", isActivationReviewOpen: true
+    }, now);
+    expect(result).toMatchObject({ tab: "all", quickFilters: ["pending", "active"], selectedIds: [], justification: "",
+      ticketNumber: "", ticketSystem: "", isActivationReviewOpen: false });
+    expect(result?.requestMode).toBeUndefined();
+  });
+
   test("reopening preserves a distinct draft and suppresses only the exact submitted intent", async () => {
     const draft = { updatedAt: Date.now(), tab: "directoryRole", sortMode: "name", selectedIds: ["directoryRole:reader:/"],
       durationHours: 1, justification: "Investigate production issue", ticketSystem: "ServiceNow", ticketNumber: "INC-123",

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DATA_CACHE_KEY } from "../src/lib/cache";
-import { buildTargetCacheKey } from "../src/lib/access";
+import { buildTargetCacheKey, buildTokenCacheKey } from "../src/lib/access";
 import { POPUP_DRAFT_KEY } from "../src/lib/popupDraft";
 import { DEFAULT_SETTINGS, SETTINGS_KEY } from "../src/lib/settings";
 import { MAX_USER_JUSTIFICATION_LENGTH } from "../src/lib/justifications";
@@ -121,6 +121,11 @@ async function waitFor(assertion: () => void | boolean, timeoutMs = 1000): Promi
   }
   throw new Error("Timed out waiting for assertion.");
 }
+
+const verifiedTokens = {
+  graph: { hasToken: true, isExpired: false, tenantId: "tenant-1", principalId: "principal-1" },
+  azureManagement: { hasToken: false, isExpired: false }
+};
 
 function clickButton(label: string): HTMLButtonElement {
   const button = [...document.querySelectorAll("button")].find((item) => item.textContent?.trim() === label);
@@ -308,7 +313,9 @@ describe("popup loading UI", () => {
         active: { items: [], errors: [], diagnostics: [] }
       }
     });
-    clickButton("PIM Groups");
+    const filter = document.querySelector<HTMLSelectElement>('[aria-label="Filter by source"]')!;
+    filter.value = "pimGroup";
+    filter.dispatchEvent(new Event("change", { bubbles: true }));
     await waitFor(() => expect(document.body.textContent).toContain("Privileged Group"));
     expect(document.querySelector(".refresh-progress-panel")).toBeTruthy();
 
@@ -660,7 +667,7 @@ describe("popup loading UI", () => {
     expect(document.body.textContent).not.toContain("Refresh completed with an issue");
     expect(document.body.textContent).not.toContain("Microsoft Graph access is limited in the captured portal token");
     expect(document.body.textContent).toContain("One role source needs a refresh.");
-    expect(document.querySelector(".token-status-summary.warn")?.textContent).toContain("Limited access");
+    expect(document.querySelector(".token-status-summary.warn")?.getAttribute("aria-label")).toContain("Limited access");
     expect(document.querySelector(".token-status-panel")?.textContent).toContain("Entra RolesLimited");
   });
 });
@@ -999,7 +1006,8 @@ describe("popup compact controls", () => {
     await waitFor(() => expect(sendMessage).toHaveBeenCalledWith({
       action: "getActivationSnapshot",
       targets: ["pimGroup"],
-      detail: "core"
+      detail: "core",
+      refresh: "all"
     }), 2500);
     await waitFor(() => expect(sendMessage).toHaveBeenCalledWith({
       action: "closePortalRecoveryTabs",
@@ -1242,7 +1250,7 @@ describe("popup compact controls", () => {
     await import("../src/popup/main");
 
     await waitFor(() => expect(document.body.textContent).toContain("Load your PIM roles"));
-    expect(document.body.textContent).toContain("Use the highlighted Refresh button above.");
+    expect(document.body.textContent).toContain("Load roles");
     expect(document.querySelector(".token-status-summary")?.textContent).toContain("Access needed");
     expect(document.querySelector(".token-status-panel")?.textContent).toContain("Entra RolesAccess needed");
     expect(document.querySelector(".token-status-panel")?.textContent).toContain("PIM GroupsAccess needed");
@@ -1251,21 +1259,15 @@ describe("popup compact controls", () => {
     expect(document.body.textContent).not.toContain("Fix access");
     expect(document.body.textContent).not.toContain("Graph token is missing.");
     expect(document.body.textContent).not.toContain("Create role bundles from Settings.");
-    expect(document.querySelectorAll(".tab-button")).toHaveLength(0);
+    expect(document.querySelectorAll(".source-select option")).toHaveLength(0);
     expect(document.querySelector(".refresh-button")?.classList.contains("needs-attention")).toBe(true);
     expect(document.querySelector(".initial-access-arrow")).toBeTruthy();
     expect(document.querySelector(".initial-access-icon")).toBeFalsy();
-    expect(document.querySelector('button[aria-label^="Open "]')).toBeFalsy();
-    clickButton("Access details");
-    await waitFor(() => expect(openedUrls).toEqual(["chrome-extension://quickpim/settings.html#role-access"]));
-
-    document.querySelector<HTMLButtonElement>(
-      'button[aria-label="Refresh all enabled data and recover missing portal access"]'
-    )?.click();
-    await waitFor(() => {
-      const activeTab = document.querySelector<HTMLButtonElement>(".tab-button.active");
-      expect(activeTab?.textContent?.trim()).toBe("Entra Roles");
-    });
+    expect(document.querySelectorAll('.token-source-row button[aria-label^="Open "]')).toHaveLength(3);
+    clickButton("Choose sources");
+    await waitFor(() => expect(openedUrls).toEqual(["chrome-extension://quickpim/settings.html#appearance"]));
+    clickButton("Load roles");
+    await waitFor(() => expect(document.querySelector<HTMLSelectElement>(".source-select select")?.value).toBe("all"));
     recoveryOpen.resolve({
       success: true,
       data: { managedCount: 0, grouped: false, openedTargets: [], reusedTargets: [] }
@@ -1807,9 +1809,9 @@ describe("popup compact controls", () => {
     await import("../src/popup/main");
 
     await waitFor(() => expect(document.body.textContent).toContain("User Administrator"));
-    expect(document.body.textContent).toContain("Pending approval");
+    expect(document.body.textContent).toContain("Awaiting approval");
     expect(document.body.textContent).toContain("0 eligible items");
-    expect(document.querySelector<HTMLInputElement>('input[type="checkbox"]')).toBeNull();
+    expect(document.querySelector<HTMLInputElement>('.role-row input[type="checkbox"]')).toBeNull();
   });
 
   test("keeps stale cached data visible while refreshing quietly in the background", async () => {
@@ -2043,9 +2045,9 @@ describe("popup compact controls", () => {
     await import("../src/popup/main");
 
     await waitFor(() => expect(document.body.textContent).toContain("Reader"));
-    expect(document.querySelector(".filter-field .field-icon")).toBeTruthy();
-    expect(document.querySelector(".sort-menu .field-icon-svg")).toBeTruthy();
-    expect(document.querySelector('[role="switch"][aria-label="Show active PIM roles only"]')).toBeTruthy();
+    expect(document.querySelector(".access-search .glyph-search")).toBeTruthy();
+    expect(document.querySelector(".sort-menu .sort-direction")).toBeTruthy();
+    expect(document.querySelector('.access-filters label:first-of-type input')).toBeTruthy();
     expect(document.querySelector('[aria-label="Clear search"]')).toBeNull();
 
     const searchInput = document.querySelector<HTMLInputElement>('[aria-label="Filter roles"]')!;
@@ -2058,7 +2060,7 @@ describe("popup compact controls", () => {
     expect(document.body.textContent).toContain("Reader");
   });
 
-  test("hides empty role tabs while keeping populated role tabs visible", async () => {
+  test("keeps enabled sources stable when a source has no results", async () => {
     document.body.innerHTML = '<div id="root"></div>';
     const azureItem: ActivationItem = {
       id: "azureRole:reader:/subscriptions/sub-1",
@@ -2121,8 +2123,9 @@ describe("popup compact controls", () => {
     await import("../src/popup/main");
 
     await waitFor(() => expect(document.body.textContent).toContain("Reader"));
-    const tabLabels = [...document.querySelectorAll(".tab-button")].map((button) => button.textContent?.trim());
-    expect(tabLabels).toEqual(["Azure Roles", "Bundles"]);
+    const tabLabels = [...document.querySelectorAll(".source-select option")].map((button) => button.textContent?.trim());
+    expect(tabLabels).toEqual(["All sources", "Entra Roles", "PIM Groups", "Azure Roles"]);
+    expect(document.querySelector(".open-bundles")).toBeTruthy();
   });
 
   test("auto-enables features that only return active PIM items after the first successful fetch", async () => {
@@ -2566,8 +2569,9 @@ describe("popup compact controls", () => {
     await import("../src/popup/main");
 
     await waitFor(() => expect(document.body.textContent).toContain("Reader"));
-    const tabLabels = [...document.querySelectorAll(".tab-button")].map((button) => button.textContent?.trim());
-    expect(tabLabels).toEqual(["Entra Roles", "Bundles"]);
+    const tabLabels = [...document.querySelectorAll(".source-select option")].map((button) => button.textContent?.trim());
+    expect(tabLabels).toEqual(["All sources", "Entra Roles", "PIM Groups"]);
+    expect(document.querySelector(".open-bundles")).toBeTruthy();
   });
 
   test("does not force a disabled feature tab back into view when all features are disabled", async () => {
@@ -2641,8 +2645,8 @@ describe("popup compact controls", () => {
     vi.resetModules();
     await import("../src/popup/main");
 
-    await waitFor(() => expect(document.body.textContent).toContain("No enabled features have data yet"));
-    expect(document.querySelectorAll(".tab-button")).toHaveLength(0);
+    await waitFor(() => expect(document.body.textContent).toContain("Enable a role source or bundles to get started"));
+    expect(document.querySelectorAll(".source-select option")).toHaveLength(0);
   });
 
   test("opens the Bundles settings section from the Bundles tab", async () => {
@@ -2707,9 +2711,8 @@ describe("popup compact controls", () => {
     await import("../src/popup/main");
 
     await waitFor(() => expect(document.body.textContent).toContain("0 eligible items"));
-    clickButton("Bundles");
     await waitFor(() => expect(document.body.textContent).toContain("Create role bundles from Settings."));
-    clickButton("Open settings");
+    clickButton("Manage bundles");
 
     await waitFor(() => expect(openedUrls).toEqual(["chrome-extension://quickpim/settings.html#bundles"]));
     expect(chromeMock.runtime.openOptionsPage).not.toHaveBeenCalled();
@@ -2733,13 +2736,13 @@ describe("popup compact controls", () => {
       [DATA_CACHE_KEY]: {
         eligible: {
           fetchedAt: Date.now(),
-          cacheKey: "graph:missing|azure:missing",
+          cacheKey: buildTokenCacheKey(verifiedTokens),
           errors: [],
           items: [eligibleItem]
         },
         active: {
           fetchedAt: Date.now(),
-          cacheKey: "graph:missing|azure:missing",
+          cacheKey: buildTokenCacheKey(verifiedTokens),
           errors: [],
           items: []
         }
@@ -2749,13 +2752,11 @@ describe("popup compact controls", () => {
     const chromeMock = {
       runtime: {
         sendMessage: vi.fn((message: { action: string }) => {
+          if (message.action === "refreshPortalTokens") return Promise.resolve({ success: true, data: { tokenStatus: verifiedTokens } });
           if (message.action === "getTokenStatus") {
             return Promise.resolve({
               success: true,
-              data: {
-                graph: { hasToken: false },
-                azureManagement: { hasToken: false }
-              }
+              data: verifiedTokens
             });
           }
           return Promise.resolve({ success: true, data: { items: [], errors: [] } });
@@ -2779,19 +2780,19 @@ describe("popup compact controls", () => {
 
     await waitFor(() => expect(document.body.textContent).toContain("Reader"));
     expect(document.body.textContent).not.toContain("Unselect all");
-    document.querySelector<HTMLInputElement>('input[type="checkbox"]')?.click();
+    document.querySelector<HTMLInputElement>('.role-row input[type="checkbox"]')?.click();
 
-    await waitFor(() => expect(document.body.textContent).toContain("Continue"));
-    expect(document.body.textContent).not.toContain("Activate 1 selected");
-    expect(document.body.textContent).not.toContain("Activation time");
+    await waitFor(() => expect(document.body.textContent).toContain("Review activation"));
+    expect(document.body.textContent).not.toContain("Activate 1 item");
+    expect(document.body.textContent).not.toContain("Duration");
     expect(document.body.textContent).toContain("Unselect all");
 
-    clickButton("Continue");
-    await waitFor(() => expect(document.body.textContent).toContain("Activate 1 selected"));
+    clickButton("Review activation");
+    await waitFor(() => expect(document.body.textContent).toContain("Activate 1 item"));
     const backButton = document.querySelector<HTMLButtonElement>('button[aria-label="Back to role selection"]');
     expect(backButton).toBeTruthy();
     expect(backButton?.title).toBe("Back to role selection");
-    expect(backButton?.parentElement?.classList.contains("activation-review-actions")).toBe(true);
+    expect(backButton?.parentElement?.classList.contains("review-heading")).toBe(true);
     const reviewScroll = document.querySelector<HTMLElement>(".activation-review-scroll");
     const activationBar = document.querySelector<HTMLElement>(".activation-bar");
     expect(reviewScroll).toBeTruthy();
@@ -2799,14 +2800,14 @@ describe("popup compact controls", () => {
     expect(backButton?.parentElement?.parentElement).toBe(activationBar);
     backButton?.click();
 
-    await waitFor(() => expect(document.body.textContent).toContain("Continue"));
-    expect(document.body.textContent).not.toContain("Activate 1 selected");
-    expect(document.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(true);
+    await waitFor(() => expect(document.body.textContent).toContain("Review activation"));
+    expect(document.body.textContent).not.toContain("Activate 1 item");
+    expect(document.querySelector<HTMLInputElement>('.role-row input[type="checkbox"]')?.checked).toBe(true);
 
     clickButton("Unselect all");
 
-    await waitFor(() => expect(document.body.textContent).not.toContain("Continue"));
-    expect(document.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(false);
+    await waitFor(() => expect(document.body.textContent).not.toContain("Review activation"));
+    expect(document.querySelector<HTMLInputElement>('.role-row input[type="checkbox"]')?.checked).toBe(false);
   });
 
   test("toggles selection when clicking role text or blank row space", async () => {
@@ -2827,13 +2828,13 @@ describe("popup compact controls", () => {
       [DATA_CACHE_KEY]: {
         eligible: {
           fetchedAt: Date.now(),
-          cacheKey: "graph:missing|azure:missing",
+          cacheKey: buildTokenCacheKey(verifiedTokens),
           errors: [],
           items: [eligibleItem]
         },
         active: {
           fetchedAt: Date.now(),
-          cacheKey: "graph:missing|azure:missing",
+          cacheKey: buildTokenCacheKey(verifiedTokens),
           errors: [],
           items: []
         }
@@ -2843,13 +2844,11 @@ describe("popup compact controls", () => {
     vi.stubGlobal("chrome", {
       runtime: {
         sendMessage: vi.fn((message: { action: string }) => {
+          if (message.action === "refreshPortalTokens") return Promise.resolve({ success: true, data: { tokenStatus: verifiedTokens } });
           if (message.action === "getTokenStatus") {
             return Promise.resolve({
               success: true,
-              data: {
-                graph: { hasToken: false },
-                azureManagement: { hasToken: false }
-              }
+              data: verifiedTokens
             });
           }
           return Promise.resolve({ success: true, data: { items: [], errors: [] } });
@@ -2870,25 +2869,25 @@ describe("popup compact controls", () => {
     await import("../src/popup/main");
 
     await waitFor(() => expect(document.body.textContent).toContain("Reader"));
-    const checkbox = document.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    const checkbox = document.querySelector<HTMLInputElement>('.role-row input[type="checkbox"]')!;
     const row = document.querySelector<HTMLElement>(".role-row")!;
 
     document.querySelector<HTMLElement>(".role-title")?.click();
     await waitFor(() => expect(checkbox.checked).toBe(true));
-    expect(document.body.textContent).toContain("Continue");
-    expect(document.body.textContent).not.toContain("Activate 1 selected");
+    expect(document.body.textContent).toContain("Review activation");
+    expect(document.body.textContent).not.toContain("Activate 1 item");
 
     row.click();
     await waitFor(() => expect(checkbox.checked).toBe(false));
-    expect(document.body.textContent).not.toContain("Continue");
+    expect(document.body.textContent).not.toContain("Review activation");
   });
 
   test("hands activation to the background and frees the form immediately after acknowledgement", async () => {
     const harness = await renderRequestPopup();
-    document.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
-    clickButton("Continue");
-    await waitFor(() => expect(document.body.textContent).toContain("Activate 1 selected"));
-    clickButton("Activate 1 selected");
+    document.querySelector<HTMLInputElement>('.role-row input[type="checkbox"]')!.click();
+    clickButton("Review activation");
+    await waitFor(() => expect(document.body.textContent).toContain("Activate 1 item"));
+    clickButton("Activate 1 item");
     await waitFor(() => expect(document.body.textContent).toContain("1 request in progress"));
     expect(document.querySelector(".activation-review-back-button")).toBeNull();
     expect(document.querySelector(".smart-progress-panel")).toBeNull();
@@ -2933,13 +2932,13 @@ describe("popup compact controls", () => {
       [DATA_CACHE_KEY]: {
         eligible: {
           fetchedAt: Date.now(),
-          cacheKey: "graph:missing|azure:missing",
+          cacheKey: buildTokenCacheKey(verifiedTokens),
           errors: [],
           items: [eligibleItem]
         },
         active: {
           fetchedAt: Date.now(),
-          cacheKey: "graph:missing|azure:missing",
+          cacheKey: buildTokenCacheKey(verifiedTokens),
           errors: [],
           items: []
         }
@@ -2949,13 +2948,11 @@ describe("popup compact controls", () => {
     const chromeMock = {
       runtime: {
         sendMessage: vi.fn((message: { action: string }) => {
+          if (message.action === "refreshPortalTokens") return Promise.resolve({ success: true, data: { tokenStatus: verifiedTokens } });
           if (message.action === "getTokenStatus") {
             return Promise.resolve({
               success: true,
-              data: {
-                graph: { hasToken: false },
-                azureManagement: { hasToken: false }
-              }
+              data: verifiedTokens
             });
           }
           return Promise.resolve({ success: true, data: { items: [], errors: [] } });
@@ -2978,24 +2975,24 @@ describe("popup compact controls", () => {
     await import("../src/popup/main");
 
     await waitFor(() => expect(document.body.textContent).toContain("Reader"));
-    document.querySelector<HTMLInputElement>('input[type="checkbox"]')?.click();
+    document.querySelector<HTMLInputElement>('.role-row input[type="checkbox"]')?.click();
 
-    await waitFor(() => expect(document.body.textContent).toContain("Continue"));
+    await waitFor(() => expect(document.body.textContent).toContain("Review activation"));
     expect(document.querySelector(".required-marker")).toBeFalsy();
     expect(document.body.textContent).not.toContain("Justification");
-    clickButton("Continue");
+    clickButton("Review activation");
     await waitFor(() => expect(document.querySelector(".required-marker")).toBeTruthy());
     expect(document.querySelector(".required-marker")?.textContent).toBe("*");
     expect(document.body.textContent).not.toContain("Justifications are requested for audit and approval");
     const justificationField = document.querySelector<HTMLTextAreaElement>(".justification-textarea")!;
     expect(justificationField.maxLength).toBe(MAX_USER_JUSTIFICATION_LENGTH);
-    clickButton("Activate 1 selected");
+    clickButton("Activate 1 item");
     await waitFor(() => expect(document.body.textContent).toContain("Enter a justification or choose a saved one."));
     expect(document.querySelector<HTMLButtonElement>('button[aria-label="Dismiss error"]')).toBeTruthy();
     setFieldValue(justificationField, "Needed for a specific access review");
     await waitFor(() => expect(document.body.textContent).not.toContain("Enter a justification or choose a saved one."));
     setFieldValue(justificationField, "");
-    clickButton("Activate 1 selected");
+    clickButton("Activate 1 item");
     await waitFor(() => expect(document.body.textContent).toContain("Enter a justification or choose a saved one."));
     document.querySelector<HTMLButtonElement>('button[aria-label="Dismiss error"]')?.click();
     await waitFor(() => expect(document.body.textContent).not.toContain("Enter a justification or choose a saved one."));
@@ -3025,13 +3022,13 @@ describe("popup compact controls", () => {
       [DATA_CACHE_KEY]: {
         eligible: {
           fetchedAt: Date.now(),
-          cacheKey: "graph:missing|azure:missing",
+          cacheKey: buildTokenCacheKey(verifiedTokens),
           errors: [],
           items: [eligibleItem]
         },
         active: {
           fetchedAt: Date.now(),
-          cacheKey: "graph:missing|azure:missing",
+          cacheKey: buildTokenCacheKey(verifiedTokens),
           errors: [],
           items: []
         }
@@ -3041,13 +3038,11 @@ describe("popup compact controls", () => {
     vi.stubGlobal("chrome", {
       runtime: {
         sendMessage: vi.fn((message: { action: string }) => {
+          if (message.action === "refreshPortalTokens") return Promise.resolve({ success: true, data: { tokenStatus: verifiedTokens } });
           if (message.action === "getTokenStatus") {
             return Promise.resolve({
               success: true,
-              data: {
-                graph: { hasToken: false },
-                azureManagement: { hasToken: false }
-              }
+              data: verifiedTokens
             });
           }
           return Promise.resolve({ success: true, data: { items: [], errors: [] } });
@@ -3068,11 +3063,11 @@ describe("popup compact controls", () => {
     await import("../src/popup/main");
 
     await waitFor(() => expect(document.body.textContent).toContain("Reader"));
-    document.querySelector<HTMLInputElement>('input[type="checkbox"]')?.click();
+    document.querySelector<HTMLInputElement>('.role-row input[type="checkbox"]')?.click();
 
-    await waitFor(() => expect(document.body.textContent).toContain("Continue"));
+    await waitFor(() => expect(document.body.textContent).toContain("Review activation"));
     expect(document.querySelector(".justification-input-wrapper")).toBeFalsy();
-    clickButton("Continue");
+    clickButton("Review activation");
     await waitFor(() => expect(document.querySelector(".justification-input-wrapper")).toBeTruthy());
     expect(document.body.textContent).not.toContain("Save justification");
 
@@ -3082,7 +3077,7 @@ describe("popup compact controls", () => {
     expect(saveButton?.querySelector(".save-icon")).toBeTruthy();
     expect(saveButton?.parentElement?.classList.contains("justification-input-wrapper")).toBe(true);
     expect(saveButton?.classList.contains("justification-save-overlay")).toBe(true);
-    expect(document.querySelector(".activation-bar > .button-row")?.textContent).not.toContain("Save justification");
+    expect(document.querySelector(".activation-review-actions")?.textContent).not.toContain("Save justification");
 
     setFieldValue(document.querySelector<HTMLTextAreaElement>(".justification-textarea")!, "INC-123 break fix");
     saveButton?.click();
@@ -3121,13 +3116,13 @@ describe("popup compact controls", () => {
       [DATA_CACHE_KEY]: {
         eligible: {
           fetchedAt: Date.now(),
-          cacheKey: "graph:missing|azure:missing",
+          cacheKey: buildTokenCacheKey(verifiedTokens),
           errors: [],
           items: [eligibleItem]
         },
         active: {
           fetchedAt: Date.now(),
-          cacheKey: "graph:missing|azure:missing",
+          cacheKey: buildTokenCacheKey(verifiedTokens),
           errors: [],
           items: []
         }
@@ -3137,13 +3132,11 @@ describe("popup compact controls", () => {
     vi.stubGlobal("chrome", {
       runtime: {
         sendMessage: vi.fn((message: { action: string }) => {
+          if (message.action === "refreshPortalTokens") return Promise.resolve({ success: true, data: { tokenStatus: verifiedTokens } });
           if (message.action === "getTokenStatus") {
             return Promise.resolve({
               success: true,
-              data: {
-                graph: { hasToken: false },
-                azureManagement: { hasToken: false }
-              }
+              data: verifiedTokens
             });
           }
           return Promise.resolve({ success: true, data: { items: [], errors: [] } });
@@ -3164,8 +3157,8 @@ describe("popup compact controls", () => {
     await import("../src/popup/main");
 
     await waitFor(() => expect(document.body.textContent).toContain("Reader"));
-    document.querySelector<HTMLInputElement>('input[type="checkbox"]')?.click();
-    clickButton("Continue");
+    document.querySelector<HTMLInputElement>('.role-row input[type="checkbox"]')?.click();
+    clickButton("Review activation");
 
     await waitFor(() => expect(document.querySelector(".justification-view-switch")).toBeTruthy());
     expect(document.querySelector('.justification-view-switch [role="tab"][aria-selected="true"]')?.textContent).toBe("History");
@@ -3190,9 +3183,9 @@ describe("popup compact controls", () => {
 
   test("keeps background permission failures visible in request details without occupying the form", async () => {
     await renderRequestPopup({ error: JSON.stringify({ errorCode: "PermissionScopeNotGranted", message: "Authorization failed due to missing permission scope PrivilegedAssignmentSchedule.ReadWrite.AzureADGroup." }) });
-    document.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
-    clickButton("Continue");
-    await waitFor(() => expect(document.body.textContent).toContain("Activate 1 selected")); clickButton("Activate 1 selected");
+    document.querySelector<HTMLInputElement>('.role-row input[type="checkbox"]')!.click();
+    clickButton("Review activation");
+    await waitFor(() => expect(document.body.textContent).toContain("Activate 1 item")); clickButton("Activate 1 item");
     await waitFor(() => expect(document.body.textContent).toContain("1 request needs attention"));
     clickButton("View requests");
     await waitFor(() => expect(document.querySelector(".request-activity-card")).toBeTruthy());
@@ -3249,8 +3242,8 @@ describe("popup compact controls", () => {
       activeUntil: undefined
     };
     const tokens = {
-      graph: { hasToken: true, capturedAt: 1 },
-      graphTargets: { pimGroup: { hasToken: true, capturedAt: 1 } },
+      graph: verifiedTokens.graph,
+      graphTargets: { pimGroup: verifiedTokens.graph },
       azureManagement: { hasToken: false }
     };
     const storageData: Record<string, unknown> = {
@@ -3302,6 +3295,7 @@ describe("popup compact controls", () => {
           }
         });
       }
+      if (message.action === "refreshPortalTokens") return Promise.resolve({ success: true, data: { tokenStatus: tokens } });
       if (message.action === "getTokenStatus") {
         return Promise.resolve({
           success: true,
@@ -3344,15 +3338,15 @@ describe("popup compact controls", () => {
     expect(assignedRow.title).toContain("not a PIM activation");
 
     activeCheckbox.click();
-    await waitFor(() => expect(document.body.textContent).toContain("Continue"));
+    await waitFor(() => expect(document.body.textContent).toContain("Review deactivation"));
     expect(activeCheckbox.checked).toBe(true);
     expect(eligibleCheckbox.disabled).toBe(true);
-    expect(document.body.textContent).not.toContain("Activation time");
+    expect(document.body.textContent).not.toContain("Duration");
 
-    clickButton("Continue");
-    await waitFor(() => expect(document.body.textContent).toContain("Disable 1 selected"));
-    expect(document.body.textContent).not.toContain("Activation time");
-    clickButton("Disable 1 selected");
+    clickButton("Review deactivation");
+    await waitFor(() => expect(document.body.textContent).toContain("Disable 1 item"));
+    expect(document.body.textContent).not.toContain("Duration");
+    clickButton("Disable 1 item");
 
     await waitFor(() =>
       expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({
@@ -3549,9 +3543,9 @@ describe("popup compact controls", () => {
 
   test("shows claims recovery in request details and never exposes the claims payload", async () => {
     const harness = await renderRequestPopup({ error: 'Authorization failed. &claims=%7B%22secretChallenge%22%3Atrue%7D' });
-    document.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
-    clickButton("Continue");
-    await waitFor(() => expect(document.body.textContent).toContain("Activate 1 selected")); clickButton("Activate 1 selected");
+    document.querySelector<HTMLInputElement>('.role-row input[type="checkbox"]')!.click();
+    clickButton("Review activation");
+    await waitFor(() => expect(document.body.textContent).toContain("Activate 1 item")); clickButton("Activate 1 item");
     await waitFor(() => expect(document.body.textContent).toContain("1 request needs attention"));
     clickButton("View requests");
     await waitFor(() => expect(document.querySelector(".request-activity-card")).toBeTruthy());
@@ -3640,7 +3634,7 @@ describe("popup compact controls", () => {
     await waitFor(() => expect(document.body.textContent).toContain("Alpha Role"));
     expect([...document.querySelectorAll(".role-title")].map((item) => item.textContent)).toEqual(["Alpha Role", "Zebra Role"]);
 
-    document.querySelector<HTMLButtonElement>('button[aria-label="Add Zebra Role to favorites"]')?.click();
+    document.querySelector<HTMLButtonElement>('button[aria-label^="Add Zebra Role to favorites,"]')?.click();
 
     await waitFor(() => {
       expect([...document.querySelectorAll(".role-title")].map((item) => item.textContent)).toEqual(["Zebra Role", "Alpha Role"]);
@@ -3648,7 +3642,7 @@ describe("popup compact controls", () => {
     expect(storageData[SETTINGS_KEY]).toMatchObject({
       favoriteItemIds: ["directoryRole:zebra:/"]
     });
-    expect(document.querySelector<HTMLButtonElement>('button[aria-label="Remove Zebra Role from favorites"]')).toBeTruthy();
+    expect(document.querySelector<HTMLButtonElement>('button[aria-label^="Remove Zebra Role from favorites,"]')).toBeTruthy();
   });
 
   test("migrates an existing legacy favorite before sorting tenant-scoped rows", async () => {
@@ -3727,7 +3721,7 @@ describe("popup compact controls", () => {
     await waitFor(() => {
       expect([...document.querySelectorAll(".role-title")].map((item) => item.textContent)).toEqual(["Zebra Role", "Alpha Role"]);
     });
-    expect(document.querySelector<HTMLButtonElement>('button[aria-label="Remove Zebra Role from favorites"]')).toBeTruthy();
+    expect(document.querySelector<HTMLButtonElement>('button[aria-label^="Remove Zebra Role from favorites,"]')).toBeTruthy();
     await waitFor(() => expect(storageData[SETTINGS_KEY]).toMatchObject({
       favoriteItemIds: ["tenant:tenant-one:directoryRole:zebra:/"]
     }));
@@ -3841,13 +3835,13 @@ describe("popup activation guardrails", () => {
       [DATA_CACHE_KEY]: {
         eligible: {
           fetchedAt: Date.now(),
-          cacheKey: "graph:missing|azure:missing",
+          cacheKey: buildTokenCacheKey(verifiedTokens),
           errors: [],
           items
         },
         active: {
           fetchedAt: Date.now(),
-          cacheKey: "graph:missing|azure:missing",
+          cacheKey: buildTokenCacheKey(verifiedTokens),
           errors: [],
           items: []
         }
@@ -3857,13 +3851,11 @@ describe("popup activation guardrails", () => {
     vi.stubGlobal("chrome", {
       runtime: {
         sendMessage: vi.fn((message: { action: string }) => {
+          if (message.action === "refreshPortalTokens") return Promise.resolve({ success: true, data: { tokenStatus: verifiedTokens } });
           if (message.action === "getTokenStatus") {
             return Promise.resolve({
               success: true,
-              data: {
-                graph: { hasToken: false },
-                azureManagement: { hasToken: false }
-              }
+              data: verifiedTokens
             });
           }
           return Promise.resolve({ success: true, data: { items: [], errors: [] } });
@@ -3884,11 +3876,11 @@ describe("popup activation guardrails", () => {
     await import("../src/popup/main");
 
     await waitFor(() => expect(document.body.textContent).toContain("Role 5"));
-    document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]').forEach((checkbox) => checkbox.click());
+    document.querySelectorAll<HTMLInputElement>('.role-row input[type="checkbox"]').forEach((checkbox) => checkbox.click());
 
-    await waitFor(() => expect(document.body.textContent).toContain("Continue"));
+    await waitFor(() => expect(document.body.textContent).toContain("Review activation"));
     expect(document.body.textContent).not.toContain("PIM works best when roles are activated only for a specific need");
-    clickButton("Continue");
+    clickButton("Review activation");
     await waitFor(() => expect(document.body.textContent).toContain("PIM works best when roles are activated only for a specific need"));
     expect(document.body.textContent).toContain("Selecting many Entra roles by default reduces the value of just-in-time access.");
   });
@@ -3915,26 +3907,24 @@ describe("popup activation guardrails", () => {
       [DATA_CACHE_KEY]: {
         eligible: {
           fetchedAt: Date.now(),
-          cacheKey: "graph:missing|azure:missing",
+          cacheKey: buildTokenCacheKey(verifiedTokens),
           errors: [],
           items: [eligibleItem]
         },
         active: {
           fetchedAt: Date.now(),
-          cacheKey: "graph:missing|azure:missing",
+          cacheKey: buildTokenCacheKey(verifiedTokens),
           errors: [],
           items: []
         }
       }
     };
     const sendMessage = vi.fn((message: { action: string }) => {
-      if (message.action === "getTokenStatus") {
+      if (message.action === "refreshPortalTokens") return Promise.resolve({ success: true, data: { tokenStatus: verifiedTokens } });
+          if (message.action === "getTokenStatus") {
         return Promise.resolve({
           success: true,
-          data: {
-            graph: { hasToken: false },
-            azureManagement: { hasToken: false }
-          }
+          data: verifiedTokens
         });
       }
       if (message.action === "activateItems") {
@@ -3962,13 +3952,13 @@ describe("popup activation guardrails", () => {
     await import("../src/popup/main");
 
     await waitFor(() => expect(document.body.textContent).toContain("Reader"));
-    document.querySelector<HTMLInputElement>('input[type="checkbox"]')?.click();
-    await waitFor(() => expect(document.body.textContent).toContain("Continue"));
+    document.querySelector<HTMLInputElement>('.role-row input[type="checkbox"]')?.click();
+    await waitFor(() => expect(document.body.textContent).toContain("Review activation"));
     expect(document.querySelector<HTMLTextAreaElement>(".justification-textarea")).toBeFalsy();
-    clickButton("Continue");
+    clickButton("Review activation");
     await waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(".justification-textarea")).toBeTruthy());
     setFieldValue(document.querySelector<HTMLTextAreaElement>(".justification-textarea")!, "BAU");
-    clickButton("Activate 1 selected");
+    clickButton("Activate 1 item");
 
     await waitFor(() => expect(document.body.textContent).toContain("Justifications are requested for audit and approval"));
     expect(document.body.textContent).toContain("Generic answers such as BAU, Admin, or needed are blocked.");
@@ -4105,21 +4095,21 @@ describe("popup draft persistence", () => {
     await waitFor(() => expect(document.body.textContent).toContain("Privileged Group"));
     expect(document.querySelector(".quick-filter-row")).toBeNull();
     expect(document.querySelector(".filter-chip")).toBeNull();
-    const activeSwitch = document.querySelector<HTMLButtonElement>('button[role="switch"][aria-label="Show active PIM roles only"]');
+    const activeSwitch = document.querySelector<HTMLInputElement>('.access-filters label:first-of-type input');
     expect(activeSwitch).toBeTruthy();
-    expect(activeSwitch?.closest(".toolbar")).toBeTruthy();
-    expect(activeSwitch?.getAttribute("aria-checked")).toBe("false");
+    expect(activeSwitch?.closest(".access-filters")).toBeTruthy();
+    expect(activeSwitch?.checked).toBe(false);
 
     const sortMenu = document.querySelector<HTMLDetailsElement>(".sort-menu")!;
     sortMenu.open = true;
     const sorterLabels = [...sortMenu.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')]
       .map((button) => button.textContent?.trim().replace(/[↑↓]/g, ""));
-    expect(sorterLabels).toEqual(["Name", "Last use", "Activation count", "Scope"]);
+    expect(sorterLabels).toEqual(["Name", "Last used", "Activation count", "Scope"]);
     sortMenu.querySelector<HTMLButtonElement>('[role="menuitemradio"][aria-checked="true"]')?.click();
     await waitFor(() => expect(sortMenu.querySelector("summary")?.getAttribute("aria-label")).toContain("descending"));
 
     activeSwitch?.click();
-    await waitFor(() => expect(activeSwitch?.getAttribute("aria-checked")).toBe("true"));
+    await waitFor(() => expect(activeSwitch?.checked).toBe(true));
     expect(document.body.textContent).not.toContain("Privileged Group");
     expect(document.body.textContent).toContain("No active PIM roles or groups found.");
     await waitFor(() => expect(storageData[POPUP_DRAFT_KEY]).toMatchObject({
@@ -4152,7 +4142,7 @@ describe("popup draft persistence", () => {
     await import("../src/popup/main");
 
     await waitFor(() => expect(document.body.textContent).toContain("Privileged Group"));
-    expect(document.querySelector(".sort-menu summary")?.getAttribute("aria-label")).toBe("Sort roles by Scope, descending");
+    await waitFor(() => expect(document.querySelector(".sort-menu summary")?.getAttribute("aria-label")).toBe("Sort roles by Scope, descending"));
   });
 
   test("Active view shows only PIM activations with a countdown and local end time", async () => {
@@ -4178,7 +4168,7 @@ describe("popup draft persistence", () => {
     await import("../src/popup/main");
 
     await waitFor(() => expect(document.body.textContent).toContain("Privileged Group"));
-    document.querySelector<HTMLButtonElement>('button[role="switch"][aria-label="Show active PIM roles only"]')?.click();
+    document.querySelector<HTMLInputElement>('.access-filters label:first-of-type input')?.click();
     await waitFor(() => expect(document.querySelector(".remaining-activation-time")?.textContent).toMatch(/2h 0[45]m/));
     const localEnd = document.querySelector<HTMLTimeElement>(".active-end-time");
     expect(localEnd?.dateTime).toBe(activeUntil);
@@ -4240,22 +4230,19 @@ describe("popup draft persistence", () => {
     clickButton("Bundles");
     await waitFor(() => expect(document.body.textContent).toContain("Daily privileged work"));
 
-    expect(document.querySelector(".bundle-configuration")?.textContent).toContain("Roles/groupsPrivileged Group");
-    expect(document.querySelector(".bundle-configuration")?.textContent).toContain("Default time2 hours");
-    expect(document.querySelector(".bundle-configuration")?.textContent).toContain("JustificationComplete the approved daily administration task.");
-    expect(document.body.textContent).not.toContain("Use defaults");
-    expect(document.body.textContent).not.toContain("Activate bundle");
-    expect(document.querySelector<HTMLButtonElement>(".bundle-actions .btn.secondary")?.textContent).toContain("Load selection");
-    expect(document.querySelector<HTMLButtonElement>(".bundle-actions .btn.primary")?.textContent).toContain("Activate now as-is");
+    expect(document.querySelector(".bundle-target")?.textContent).toContain("Privileged Group");
+    expect(document.querySelector(".bundle-parameters")?.textContent).toContain("2 hours");
+    expect(document.querySelector(".bundle-parameters")?.textContent).toContain("Complete the approved daily administration task.");
+    expect(document.querySelector<HTMLButtonElement>(".bundle-actions .btn.secondary")?.textContent).toContain("Review bundle");
+    expect(document.querySelector<HTMLButtonElement>(".bundle-actions .btn.primary")?.textContent).toContain("Activate now");
     expect(document.querySelector<HTMLButtonElement>(".bundle-actions .btn.primary")?.disabled).toBe(false);
-
-    clickButton("Load selection");
-    await waitFor(() => expect(document.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toContain("PIM Groups"));
-    expect(document.querySelector(".role-row.selected")).toBeTruthy();
-    expect([...document.querySelectorAll("button")].some((button) => button.textContent?.trim() === "Continue")).toBe(true);
+    clickButton("Review bundle");
+    await waitFor(() => expect(document.querySelector(".review-target")?.textContent).toContain("Privileged Group"));
+    expect(document.querySelector<HTMLTextAreaElement>(".justification-textarea")?.value).toBe("Complete the approved daily administration task.");
+    expect(document.querySelector(".activation-review-actions")?.textContent).toContain("Activate 1 item");
   });
 
-  test("keeps account and required token details compact and moves the portal action into the selected tab", async () => {
+  test("keeps account and required token details compact and keeps portal actions in the account menu", async () => {
     document.body.innerHTML = '<div id="root"></div>';
     const writeText = vi.fn(async () => undefined);
     vi.stubGlobal("navigator", { clipboard: { writeText } });
@@ -4276,16 +4263,16 @@ describe("popup draft persistence", () => {
 
     await waitFor(() => expect(document.body.textContent).toContain("Privileged Group"));
     expect(document.querySelector(".brand .identity-context")).toBeNull();
-    expect(document.querySelector('[aria-label="Show Microsoft account details"]')).toBeTruthy();
+    expect(document.querySelector('[aria-label^="Microsoft account and access"]')).toBeTruthy();
     expect(document.querySelector(".account-popover-panel")?.textContent).toContain("admin@contoso.onmicrosoft.com");
     expect(document.querySelector(".account-popover-panel")?.textContent).toContain("tenant-1");
-    expect(document.querySelectorAll(".account-detail-row")).toHaveLength(2);
-    expect(document.querySelector(".token-status-summary")?.textContent).toContain("Access ready");
+    expect(document.querySelectorAll(".account-detail-row")).toHaveLength(3);
+    expect(document.querySelector(".token-status-summary")?.getAttribute("aria-label")).toContain("Access ready");
     expect(document.querySelector(".token-status-panel")?.textContent).toContain("PIM GroupsReady (1 min ago)");
     expect(document.querySelector(".token-status-panel")?.textContent).toContain("Entra RolesNot needed");
     expect(document.querySelector(".token-status-panel")?.textContent).toContain("Azure RolesNot needed");
     expect(document.querySelectorAll(".token-source-row.not-needed")).toHaveLength(2);
-    expect(document.querySelector('.header-actions [aria-label^="Open "]')).toBeNull();
+    expect(document.querySelector('.header-actions [aria-label^="Open "]')).toBeTruthy();
     expect(document.querySelector('[aria-label="Open PIM Groups in Microsoft Entra"]')).toBeTruthy();
 
     const accountMenu = document.querySelector<HTMLDetailsElement>(".account-popover")!;
@@ -4308,7 +4295,8 @@ describe("popup draft persistence", () => {
     await waitFor(() => expect(writeText).toHaveBeenCalledWith("tenant-1"));
 
     clickButton("Bundles");
-    await waitFor(() => expect(document.querySelector('[aria-label="Open PIM Groups in Microsoft Entra"]')).toBeNull());
+    await waitFor(() => expect(document.querySelector(".bundle-tab")).toBeTruthy());
+    expect(document.querySelector('[aria-label="Open PIM Groups in Microsoft Entra"]')).toBeTruthy();
   });
 
   test("restores selection, tab, search, sort, review state, duration, justification, and tickets", async () => {
@@ -4325,6 +4313,8 @@ describe("popup draft persistence", () => {
         justification: "Needed for group maintenance",
         ticketSystem: "ServiceNow",
         ticketNumber: "INC-123",
+        tenantId: "tenant-1",
+        principalId: "principal-1",
         isActivationReviewOpen: true
       }
     };
@@ -4333,18 +4323,70 @@ describe("popup draft persistence", () => {
     vi.resetModules();
     await import("../src/popup/main");
 
-    await waitFor(() => expect(document.body.textContent).toContain("Activate 1 selected"));
+    await waitFor(() => expect(document.body.textContent).toContain("Activate 1 item"));
     await waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(".justification-textarea")).toBeTruthy());
-    expect(document.querySelector<HTMLInputElement>('input[aria-label="Filter roles"]')?.value).toBe("Privileged");
-    expect(document.querySelector(".sort-menu summary")?.getAttribute("aria-label")).toBe("Sort roles by Activation count, descending");
     expect(document.querySelector<HTMLTextAreaElement>(".justification-textarea")?.value).toBe("Needed for group maintenance");
     const inputs = [...document.querySelectorAll<HTMLInputElement>(".activation-grid .input")];
     expect(inputs.map((input) => input.value)).toEqual(["ServiceNow", "INC-123"]);
-    expect(document.querySelector<HTMLSelectElement>(".activation-bar .select")?.value).toBe("2");
+    expect(document.querySelector('.duration-choices [aria-pressed="true"]')?.textContent).toBe("2 hours");
+    document.querySelector<HTMLButtonElement>(".activation-review-back-button")!.click();
+    await waitFor(() => expect(document.querySelector(".access-search")).toBeTruthy());
+    expect(document.querySelector<HTMLInputElement>('input[aria-label="Filter roles"]')?.value).toBe("Privileged");
+    expect(document.querySelector(".sort-menu summary")?.getAttribute("aria-label")).toBe("Sort roles by Activation count, descending");
     await waitFor(() => expect(storageData[POPUP_DRAFT_KEY]).toMatchObject({
       tenantId: "tenant-1",
       principalId: "principal-1"
     }));
+  });
+
+  test.each([{}, { tenantId: "tenant-1" }, { principalId: "principal-1" }])(
+    "never binds private draft fields to matching roles when the owner is incomplete (%j)", async (owner) => {
+      document.body.innerHTML = '<div id="root"></div>';
+      const storageData: Record<string, unknown> = {
+        [SETTINGS_KEY]: DEFAULT_SETTINGS,
+        [POPUP_DRAFT_KEY]: {
+          ...owner, updatedAt: Date.now(), tab: "pimGroup", sortMode: "name", selectedIds: [pimGroupItem.id],
+          justification: "Private maintenance", ticketSystem: "Private", ticketNumber: "PRIVATE-9",
+          durationHours: 1, isActivationReviewOpen: true
+        }
+      };
+      vi.stubGlobal("chrome", popupChromeMock(storageData));
+      vi.resetModules();
+      await import("../src/popup/main");
+      await waitFor(() => expect(document.body.textContent).toContain("Privileged Group"));
+      await waitFor(() => expect(storageData[POPUP_DRAFT_KEY]).toMatchObject({
+        selectedIds: [], justification: "", ticketSystem: "", ticketNumber: "", isActivationReviewOpen: false
+      }));
+      expect(document.querySelector(".justification-textarea")).toBeNull();
+      expect(document.body.textContent).toContain("could not be verified");
+    }
+  );
+
+  test("a failed save stops Settings navigation and keeps a retryable draft", async () => {
+    document.body.innerHTML = '<div id="root"></div>';
+    const storageData: Record<string, unknown> = { [SETTINGS_KEY]: DEFAULT_SETTINGS };
+    const api = popupChromeMock(storageData);
+    const set = api.storage.local.set;
+    let rejectDraft = true;
+    api.storage.local.set = vi.fn(async (value: Record<string, unknown>) => {
+      if (rejectDraft && POPUP_DRAFT_KEY in value) throw new Error("disk full");
+      return set(value);
+    });
+    vi.stubGlobal("chrome", api);
+    vi.resetModules();
+    await import("../src/popup/main");
+    await waitFor(() => expect(document.querySelector(".role-row input")).toBeTruthy());
+    document.querySelector<HTMLInputElement>(".role-row input")!.click();
+    await waitFor(() => expect(document.querySelector(".selection-footer")).toBeTruthy());
+    const settings = document.querySelector<HTMLButtonElement>('button[aria-label="Settings"]')!;
+    settings.click();
+    await waitFor(() => expect(document.body.textContent).toContain("draft could not be saved"));
+    expect(api.tabs.create).not.toHaveBeenCalled();
+    expect(document.querySelector<HTMLInputElement>(".role-row input")!.checked).toBe(true);
+    rejectDraft = false;
+    settings.click();
+    await waitFor(() => expect(api.tabs.create).toHaveBeenCalledTimes(1));
+    expect(storageData[POPUP_DRAFT_KEY]).toMatchObject({ selectedIds: [pimGroupItem.id] });
   });
 
   test("clears a restored selection that belongs to another tenant", async () => {
@@ -4372,7 +4414,7 @@ describe("popup draft persistence", () => {
     await import("../src/popup/main");
 
     await waitFor(() => expect(document.body.textContent).toContain("another or an unknown Microsoft account context"));
-    expect(document.body.textContent).not.toContain("Activate 1 selected");
+    expect(document.body.textContent).not.toContain("Activate 1 item");
     await waitFor(() => expect(storageData[POPUP_DRAFT_KEY]).toMatchObject({ selectedIds: [] }));
   });
 
@@ -4414,7 +4456,7 @@ describe("popup draft persistence", () => {
     snapshot.resolve({ success: true, data: { eligible: { items: [], errors: [], diagnostics: [] }, active: { items: [], errors: [], diagnostics: [] } } });
 
     await waitFor(() => expect(storageData[POPUP_DRAFT_KEY]).toMatchObject({ selectedIds: [], tab: "bundles" }));
-    expect(document.body.textContent).not.toContain("Activate 1 selected");
+    expect(document.body.textContent).not.toContain("Activate 1 item");
   });
 
   test("saves draft after edits, preserves it before opening portal, and clears it from Unselect all", async () => {
@@ -4430,8 +4472,8 @@ describe("popup draft persistence", () => {
 
     await waitFor(() => expect(document.body.textContent).toContain("Privileged Group"));
     document.querySelector<HTMLElement>(".role-row.selectable")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    await waitFor(() => expect(document.body.textContent).toContain("Continue"));
-    clickButton("Continue");
+    await waitFor(() => expect(document.body.textContent).toContain("Review activation"));
+    clickButton("Review activation");
     await waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(".justification-textarea")).toBeTruthy());
     setFieldValue(document.querySelector<HTMLTextAreaElement>(".justification-textarea")!, "Needed for group maintenance");
     const inputs = [...document.querySelectorAll<HTMLInputElement>(".activation-grid .input")];
@@ -4440,7 +4482,7 @@ describe("popup draft persistence", () => {
 
     await waitFor(() => {
       expect(storageData[POPUP_DRAFT_KEY]).toMatchObject({
-        tab: "pimGroup",
+        tab: "all",
         selectedIds: [pimGroupItem.id],
         justification: "Needed for group maintenance",
         ticketSystem: "ServiceNow",
@@ -4449,6 +4491,8 @@ describe("popup draft persistence", () => {
       });
     });
 
+    document.querySelector<HTMLButtonElement>(".activation-review-back-button")!.click();
+    await waitFor(() => expect(document.querySelector(".account-popover")).toBeTruthy());
     document.querySelector<HTMLButtonElement>('button[aria-label="Open PIM Groups in Microsoft Entra"]')?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     await waitFor(() => expect(chromeMock.tabs.create).toHaveBeenCalled());
     expect(storageData[POPUP_DRAFT_KEY]).toBeTruthy();
@@ -4773,12 +4817,16 @@ describe("popup dark mode", () => {
 async function renderRequestPopup(options: { existing?: boolean; error?: string } = {}) {
   document.body.innerHTML = '<div id="root"></div>';
   const now = Date.now();
-  const item: ActivationItem = { id: "directoryRole:reader:/", type: "directoryRole", sourceName: "Reader", displayName: "Reader", principalId: "principal-1", scopeLabel: "Tenant", status: "eligible", roleDefinitionId: "reader", directoryScopeId: "/", activationRequirements: { justification: false, ticket: false } };
-  const operation = (id: string): RequestOperationRecord => ({ id, action: "activate", itemIds: [item.id], targets: ["directoryRole"], startedAt: now, updatedAt: now, state: options.error ? "complete" : "running", durationHours: 0.5,
+  const tokens = verifiedTokens;
+  const item: ActivationItem = { tenantId: "tenant-1", id: "directoryRole:reader:/", type: "directoryRole", sourceName: "Reader", displayName: "Reader", principalId: "principal-1", scopeLabel: "Tenant", status: "eligible", roleDefinitionId: "reader", directoryScopeId: "/", activationRequirements: { justification: false, ticket: false } };
+  const operation = (id: string): RequestOperationRecord => ({ id, tenantId: "tenant-1", principalId: "principal-1", action: "activate", itemIds: [item.id], targets: ["directoryRole"], startedAt: now, updatedAt: now, state: options.error ? "complete" : "running", durationHours: 0.5,
     items: [{ itemId: item.id, itemName: item.displayName, itemType: item.type, principalId: item.principalId, scopeLabel: item.scopeLabel, state: options.error ? "terminal" : "prepared", updatedAt: now,
       ...(options.error ? { result: { itemId: item.id, itemName: item.displayName, success: false, error: options.error } } : {}) }] });
-  const storage: Record<string, unknown> = { [SETTINGS_KEY]: DEFAULT_SETTINGS,
-    [DATA_CACHE_KEY]: { eligible: { fetchedAt: now, cacheKey: "graph:missing|azure:missing", errors: [], items: [item] }, active: { fetchedAt: now, cacheKey: "graph:missing|azure:missing", errors: [], items: [] } },
+  const storage: Record<string, unknown> = { [SETTINGS_KEY]: { ...DEFAULT_SETTINGS, preferences: { ...DEFAULT_SETTINGS.preferences, enabledFeatures: ["directoryRole"], autoEnabledFeaturesInitialized: true } },
+    [DATA_CACHE_KEY]: {
+      eligibleByTarget: { directoryRole: { fetchedAt: now, cacheKey: buildTargetCacheKey(tokens, "directoryRole"), errors: [], items: [item] } },
+      activeByTarget: { directoryRole: { fetchedAt: now, cacheKey: buildTargetCacheKey(tokens, "directoryRole"), errors: [], items: [] } }
+    },
     "quickPimRequestOperations.v2": options.existing ? [operation("request_existing")] : []
   };
   const createTab = vi.fn();
@@ -4788,11 +4836,13 @@ async function renderRequestPopup(options: { existing?: boolean; error?: string 
       return { success: true, data: { operationId: message.request.operationId } };
     }
     if (message.action === "getRequestOperations") return { success: true, data: storage["quickPimRequestOperations.v2"] };
-    if (message.action === "getTokenStatus") return { success: true, data: { graph: { hasToken: false }, azureManagement: { hasToken: false } } };
+    if (message.action === "getActivationSnapshot") return { success: true, data: { eligible: { items: [item], errors: [] }, active: { items: [], errors: [] } } };
+    if (message.action === "refreshPortalTokens") return { success: true, data: { tokenStatus: tokens } };
+    if (message.action === "getTokenStatus") return { success: true, data: tokens };
     return { success: true, data: { items: [], errors: [] } };
   });
   vi.stubGlobal("chrome", { runtime: { getURL: (path: string) => `chrome-extension://quickpim/${path}`, sendMessage: send },
-    storage: { local: { get: async (key: string) => ({ [key]: storage[key] }), set: async (value: Record<string, unknown>) => Object.assign(storage, value), remove: async (key: string) => { delete storage[key]; } } }, tabs: { create: createTab } });
+    storage: { local: { get: async (keys: string | string[]) => Object.fromEntries([keys].flat().map((key) => [key, storage[key]])), set: async (value: Record<string, unknown>) => Object.assign(storage, value), remove: async (key: string) => { delete storage[key]; } } }, tabs: { create: createTab } });
   vi.resetModules(); await import("../src/popup/main");
   await waitFor(() => expect(document.body.textContent).toContain("Reader"));
   return { send, storage, createTab };

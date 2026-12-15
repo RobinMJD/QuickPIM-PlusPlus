@@ -38,7 +38,7 @@ export function verifyStorePackage(zipPath, expectedVersion) {
       entry.split("/").some((segment) => FORBIDDEN_PACKAGE_SEGMENTS.has(segment)) ||
       /(^|\/)\.(?:DS_Store|git|gitignore|env)/i.test(entry) ||
       /\.map$/i.test(entry) ||
-      (!entry.endsWith("/") && !ALLOWED_PACKAGE_EXTENSIONS.has(extname(entry).toLowerCase()))
+      (entry !== "img/lucide/LICENSE.txt" && !entry.endsWith("/") && !ALLOWED_PACKAGE_EXTENSIONS.has(extname(entry).toLowerCase()))
   );
   if (unsafeEntry) {
     throw new Error(`Store package contains an unsafe or unwanted entry: ${unsafeEntry}`);

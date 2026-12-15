@@ -33,6 +33,14 @@ export function normalizeActiveAssignmentType(value: string | undefined): Active
   return "unknown";
 }
 
+// A future administrative assignment isn't the user's scheduled PIM request.
+export function getAssignmentStatus(
+  start: string | undefined, assignmentType: ActiveAssignmentType | undefined, now: number
+): "scheduled" | "active" | undefined {
+  if (start && Date.parse(start) > now) return assignmentType === "activated" ? "scheduled" : undefined;
+  return "active";
+}
+
 export function durationHoursToIso(durationHours: number): string {
   return `PT${Math.round(durationHours * 60)}M`;
 }

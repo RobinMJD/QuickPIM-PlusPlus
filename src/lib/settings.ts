@@ -39,15 +39,15 @@ export const SETTINGS_REVISION_KEY = "quickPimSettingsRevision.v1";
 const MAX_SETTINGS_MUTATION_ATTEMPTS = 8;
 const MAX_HISTORY_ENTRIES = 50;
 const MAX_ACTIVITY_HISTORY_ENTRIES = 200;
-const MAX_ALIASES = 300;
-const MAX_FAVORITES = 300;
-const MAX_ALIAS_LENGTH = 120;
-const MAX_ITEM_ID_LENGTH = 512;
+export const MAX_ALIASES = 300;
+export const MAX_FAVORITES = 300;
+export const MAX_ALIAS_LENGTH = 120;
+export const MAX_ITEM_ID_LENGTH = 512;
 const MAX_ACTIVITY_EVENT_ID_LENGTH = 256;
-const MAX_SAVED_JUSTIFICATIONS = 100;
-const MAX_BUNDLES = 50;
-const MAX_BUNDLE_ITEMS = 100;
-const MAX_BUNDLE_NAME_LENGTH = 80;
+export const MAX_SAVED_JUSTIFICATIONS = 100;
+export const MAX_BUNDLES = 50;
+export const MAX_BUNDLE_ITEMS = 100;
+export const MAX_BUNDLE_NAME_LENGTH = 80;
 const MAX_TIMESTAMP_FUTURE_SKEW_MS = 5 * 60_000;
 export const ROLE_FEATURES: Array<ActivationItem["type"]> = ["directoryRole", "pimGroup", "azureRole"];
 export const ALL_FEATURES: QuickPimFeature[] = [...ROLE_FEATURES, "bundles"];
@@ -572,31 +572,24 @@ export function sortItems(
   referenceData?: ReferenceDataCache,
   sortDirection: SortDirection = getDefaultSortDirection(sortMode)
 ): ActivationItem[] {
-  const sortable = [...items];
-  const favoriteItemIds = new Set((settings.favoriteItemIds || []).map(normalizeActivationItemId));
-  const isFavorite = (item: ActivationItem) => getActivationItemIdentityCandidates(item)
-    .some((identity) => favoriteItemIds.has(normalizeActivationItemId(identity)));
-  return sortable.sort((a, b) => {
-    const favoriteDiff = Number(isFavorite(b)) - Number(isFavorite(a));
-    if (favoriteDiff) {
-      return favoriteDiff;
-    }
-
-    let comparison: number;
-    if (sortMode === "lastUsed") {
-      const aDate = getUsage(a, settings).lastUsedAt || "";
-      const bDate = getUsage(b, settings).lastUsedAt || "";
-      comparison = aDate.localeCompare(bDate) || getDisplayName(a, settings, referenceData).localeCompare(getDisplayName(b, settings, referenceData));
-    } else if (sortMode === "activationCount") {
-      const diff = getUsage(b, settings).activationCount - getUsage(a, settings).activationCount;
-      comparison = -diff || getDisplayName(a, settings, referenceData).localeCompare(getDisplayName(b, settings, referenceData));
-    } else if (sortMode === "scope") {
-      comparison = getScopeLabel(a, referenceData).localeCompare(getScopeLabel(b, referenceData)) || getDisplayName(a, settings, referenceData).localeCompare(getDisplayName(b, settings, referenceData));
-    } else {
-      comparison = getDisplayName(a, settings, referenceData).localeCompare(getDisplayName(b, settings, referenceData));
-    }
+  // Normalize identities and resolve aliases once per row, outside the comparator.
+  const favorites = new Set(settings.favoriteItemIds.map(normalizeActivationItemId));
+  const rows = items.map((item) => ({
+    item,
+    favorite: getActivationItemIdentityCandidates(item).some((id) => favorites.has(normalizeActivationItemId(id))),
+    name: getDisplayName(item, settings, referenceData),
+    scope: sortMode === "scope" ? getScopeLabel(item, referenceData) : "",
+    usage: sortMode === "activationCount" || sortMode === "lastUsed" ? getUsage(item, settings) : undefined
+  }));
+  rows.sort((a, b) => {
+    if (a.favorite !== b.favorite) return a.favorite ? -1 : 1;
+    const value = sortMode === "activationCount" ? a.usage!.activationCount - b.usage!.activationCount
+      : sortMode === "lastUsed" ? (a.usage!.lastUsedAt || "").localeCompare(b.usage!.lastUsedAt || "")
+      : sortMode === "scope" ? a.scope.localeCompare(b.scope) : 0;
+    const comparison = value || a.name.localeCompare(b.name);
     return sortDirection === "descending" ? -comparison : comparison;
   });
+  return rows.map(({ item }) => item);
 }
 
 export function getDefaultSortDirection(sortMode: SortMode): SortDirection {

@@ -1,3 +1,4 @@
+import { extensionChannel } from "./extensionChannel";
 import { chromium, expect, test, type BrowserContext, type Worker } from "@playwright/test";
 import path from "node:path";
 import type { ActivationResponse, DirectoryRoleItem, TrackedPimRequestStore } from "../../src/lib/types";
@@ -14,7 +15,7 @@ let extensionId: string;
 test.beforeEach(async () => {
   const extensionPath = path.resolve(process.env.QUICKPIM_E2E_EXTENSION_DIR || "dist");
   context = await chromium.launchPersistentContext("", {
-    channel: "chromium",
+    channel: extensionChannel,
     headless: true,
     offline: true,
     args: [`--disable-extensions-except=${extensionPath}`, `--load-extension=${extensionPath}`]

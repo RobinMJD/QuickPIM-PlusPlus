@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { AccessIcon } from "../components/AccessIcon";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatDateOnly, formatLocalDateTime } from "../lib/dateFormat";
 import {
   formatActivationItemStatusLabel,
@@ -13,13 +14,13 @@ import {
 } from "../lib/popupModel";
 import { getDisplayName, getScopeLabel, getUsage } from "../lib/settings";
 import {
-  activationItemIdentitiesMatch,
   getActivationItemIdentity,
   getActivationItemIdentityCandidates,
   normalizeActivationItemId
 } from "../lib/activationIdentity";
 import type { ActivationItem, PopupRequestMode, QuickPimSettings, ReferenceDataCache } from "../lib/types";
 import type { RequestItemProgress } from "../lib/requestActivity";
+import { SCHEDULE_START_CONFIRMATION_MS } from "../lib/requestTracking";
 import { RefreshIcon } from "../components/RefreshIcon";
 
 const MAX_EXPIRY_TIMER_DELAY_MS = 2_147_000_000;
@@ -52,6 +53,7 @@ export function RoleList({
   getApprovalRequestId,
   getApprovalRefreshState,
   onRefreshApproval,
+  unverifiedTargets = [],
   readonly = false
 }: {
   items: ActivationItem[];
@@ -74,6 +76,7 @@ export function RoleList({
   getApprovalRequestId?: (item: ActivationItem) => string | undefined;
   getApprovalRefreshState?: (item: ActivationItem) => ApprovalRefreshState | undefined;
   onRefreshApproval?: (item: ActivationItem, requestId: string) => Promise<void>;
+  unverifiedTargets?: ActivationItem["type"][];
   readonly?: boolean;
 }) {
   const [activeNow, setActiveNow] = useState(() => Date.now());
@@ -87,7 +90,12 @@ export function RoleList({
     let nextExpiry: number | undefined;
 
     for (const item of items) {
-      if (item.status !== "active" || !item.activeUntil) continue;
+      if (item.status === "scheduled" && item.activeFrom) {
+        const startsAt = Date.parse(item.activeFrom);
+        const checkAt = startsAt > now ? startsAt : startsAt + SCHEDULE_START_CONFIRMATION_MS;
+        if (checkAt > now) nextExpiry = Math.min(nextExpiry ?? checkAt, checkAt);
+      }
+      if ((item.status !== "active" && item.status !== "scheduled") || !item.activeUntil) continue;
       const expiresAt = Date.parse(item.activeUntil);
       if (!Number.isFinite(expiresAt)) continue;
       const identity = getActivationItemIdentity(item);
@@ -120,10 +128,12 @@ export function RoleList({
   const handleActivationExpired = useCallback(() => {
     setActiveNow(Date.now());
   }, []);
+  const selectedKeys = useMemo(() => new Set([...selectedIds].map(normalizeActivationItemId)), [selectedIds]);
+  const now = Date.now();
   const visibleItems = items.filter((item) => {
-    if (item.status !== "active" || !item.activeUntil) return true;
+    if ((item.status !== "active" && item.status !== "scheduled") || !item.activeUntil) return true;
     const expiresAt = Date.parse(item.activeUntil);
-    return !Number.isFinite(expiresAt) || expiresAt > activeNow;
+    return !Number.isFinite(expiresAt) || expiresAt > now;
   });
 
   if (!visibleItems.length) {
@@ -133,7 +143,7 @@ export function RoleList({
   return (
     <div className="item-list">
       {visibleItems.map((item) => {
-        const usage = getUsage(item, settings);
+        const usage = showActivationCounters || showLastEnablementDate ? getUsage(item, settings) : undefined;
         const actionState = getRowActionState(item);
         const itemMode = actionState.mode;
         const requestProgress = getRequestProgress?.(item);
@@ -143,14 +153,23 @@ export function RoleList({
           ? approvalRefresh : undefined;
         const rowId = `role-row-${getActivationItemIdentity(item)}`;
         const requestPending = Boolean(requestProgress || isRequestPending?.(item));
+        const unverified = unverifiedTargets.includes(item.type);
         const isActionable = !readonly && !requestPending && actionState.selectable && Boolean(itemMode);
-        const isSelectable = Boolean(isActionable && (!requestMode || requestMode === itemMode));
-        const selected = isSelectable && [...selectedIds].some((itemId) =>
-          activationItemIdentitiesMatch(itemId, item.id));
+        const identities = getActivationItemIdentityCandidates(item).map(normalizeActivationItemId);
+        const selected = isActionable && selectedKeys.has(normalizeActivationItemId(item.id));
+        const isSelectable = Boolean(isActionable && (selected || !unverified) && (!requestMode || requestMode === itemMode));
         const displayName = getDisplayName(item, settings, referenceData);
-        const isFavorite = getActivationItemIdentityCandidates(item)
-          .some((identity) => favoriteIds.has(normalizeActivationItemId(identity)));
+        const scope = getScopeLabel(item, referenceData);
+        const isFavorite = identities.some((identity) => favoriteIds.has(identity));
         const statusTitle = getActivationStatusTitle(item);
+        const scheduled = item.status === "scheduled";
+        const startsAt = scheduled ? formatLocalDateTime(item.activeFrom) : "";
+        const starting = scheduled && Date.parse(item.activeFrom || "") <= now;
+        const overdue = starting && Date.parse(item.activeFrom || "") + SCHEDULE_START_CONFIRMATION_MS <= now;
+        const statusLabel = overdue || requestProgress?.status === "statusUnavailable" ? "Status unavailable"
+          : unverified && item.status === "eligible" && !requestProgress ? "Status unavailable" : scheduled ? (starting ? "Confirming activation" : formatActivationItemStatusLabel(item))
+          : requestProgress?.label || (requestPending ? "request in progress" : approvalRequestId ? "Awaiting approval" : formatActivationItemStatusLabel(item));
+        const refreshLabel = scheduled ? "Refresh activation status" : "Refresh approval status";
         const activeAssignmentType = getEffectiveActiveAssignmentType(item);
         const statusBadgeClass = activeAssignmentType === "assigned"
           ? "assigned"
@@ -160,12 +179,12 @@ export function RoleList({
         const statusRowClass = item.status === "active"
           ? activeAssignmentType === "assigned" ? "assigned-row" : "active-row"
           : item.status === "pendingApproval" ? "pending-row" : "";
-        const lastEnabledDate = showLastEnablementDate ? formatDateOnly(usage.lastUsedAt) : "";
+        const lastEnabledDate = showLastEnablementDate ? formatDateOnly(usage?.lastUsedAt) : "";
         const activeEndDateTime = showActiveExpiryDetails && activeAssignmentType === "activated"
           ? formatLocalDateTime(item.activeUntil)
           : "";
         const policySummary = showEnablementDetails ? getRowPolicySummary(item) : [];
-        const rowTitle = requestPending ? "A request for this item and scope is in progress. You can request other items." : actionState.reason || (!isSelectable && requestMode && itemMode ? `Clear the current selection to ${itemMode === "activate" ? "activate" : "deactivate"} this item.` : undefined);
+        const rowTitle = unverified ? "Status unavailable. Retry this source to verify access." : requestPending ? "A request for this item and scope is in progress. You can request other items." : actionState.reason || (!isSelectable && requestMode && itemMode ? `Clear the current selection to ${itemMode === "activate" ? "activate" : "deactivate"} this item.` : undefined);
         const body = (
           <>
             <button
@@ -176,7 +195,7 @@ export function RoleList({
                 onToggleFavorite?.(getActivationItemIdentity(item));
               }}
               title={isFavorite ? "Remove from favorites" : "Add to favorites"}
-              aria-label={`${isFavorite ? "Remove" : "Add"} ${displayName} ${isFavorite ? "from" : "to"} favorites`}
+              aria-label={`${isFavorite ? "Remove" : "Add"} ${displayName} ${isFavorite ? "from" : "to"} favorites, ${scope}`}
             >
               <StarIcon filled={isFavorite} />
             </button>
@@ -186,8 +205,8 @@ export function RoleList({
                 {isHighPrivilegeItem(item) ? <CrownIcon /> : null}
               </p>
               <div className="role-meta">
-                <span className={`badge ${item.type}`}>{typeLabel(item.type)}</span>
-                <span className="scope-label">{getScopeLabel(item, referenceData)}</span>
+                <span className={`badge ${item.type}`}><AccessIcon type={item.type} />{typeLabel(item.type)}</span>
+                <span aria-hidden="true">·</span><span className="scope-label">{scope}</span>
                 {lastEnabledDate ? <span>last enabled {lastEnabledDate}</span> : null}
               </div>
               {policySummary.length ? (
@@ -199,22 +218,22 @@ export function RoleList({
                 </details>
               ) : null}
             </div>
-            <div className="role-status-stack">
+            <div className={`role-status-stack ${scheduled ? "scheduled-status" : ""}`}>
               {showActivationCounters ? (
-                <span className="activation-count" title={`${usage.activationCount} activation${usage.activationCount === 1 ? "" : "s"}`}>
-                  {usage.activationCount}
+                <span className="activation-count" title={`${usage?.activationCount} activation${usage?.activationCount === 1 ? "" : "s"}`}>
+                  {usage?.activationCount}
                 </span>
               ) : null}
               <div className="role-status-actions">
-                <span className={`badge status-badge ${requestPending ? "request-pending" : statusBadgeClass}`} title={requestProgress?.label || statusTitle}>
-                  {requestProgress?.label || (requestPending ? "request in progress" : approvalRequestId ? "Awaiting approval" : formatActivationItemStatusLabel(item))}
+                <span className={`badge status-badge ${requestPending && !scheduled && item.status !== "pendingApproval" ? "request-pending" : statusBadgeClass}`} title={scheduled ? statusTitle : requestProgress?.label || statusTitle}>
+                  {statusLabel}
                 </span>
                 {approvalRequestId && onRefreshApproval ? (
                   <button
                     type="button"
                     className={`btn icon-btn approval-refresh-button ${approvalFeedback?.checking ? "spinning" : ""}`}
-                    aria-label={`Refresh approval status for ${displayName}`}
-                    title="Refresh approval status"
+                    aria-label={`${refreshLabel} for ${displayName}, ${scope}`}
+                    title={refreshLabel}
                     aria-disabled={approvalFeedback?.checking || undefined}
                     onClick={(event) => {
                       event.stopPropagation();
@@ -233,9 +252,17 @@ export function RoleList({
                   </button>
                 ) : null}
               </div>
+              {startsAt && item.activeFrom && !starting ? (
+                <time className="scheduled-start-time" dateTime={item.activeFrom} title="Scheduled start in your local time zone">
+                  Starts {startsAt}
+                </time>
+              ) : null}
+              {scheduled && !starting && item.activeFrom && showRemainingActivationTime ? (
+                <RemainingActivationTime activeUntil={item.activeFrom} untilStart />
+              ) : null}
               {approvalFeedback ? (
                 <span className={`approval-refresh-feedback${approvalFeedback.error ? " error" : ""}`} role="status">
-                  {approvalFeedback.checking ? "Checking approval…" : approvalFeedback.message}
+                  {approvalFeedback.checking ? (scheduled ? "Checking status…" : "Checking approval…") : approvalFeedback.message}
                 </span>
               ) : null}
               {shouldShowRemainingActivationTime(item, showRemainingActivationTime) && item.activeUntil ? (
@@ -260,20 +287,17 @@ export function RoleList({
             key={item.id}
             id={rowId}
             onClick={() => isSelectable && onToggle?.(item.id)}
-            onKeyDown={(event) => {
-              if (event.target !== event.currentTarget || (event.key !== "Enter" && event.key !== " ")) return;
-              event.preventDefault();
-              if (isSelectable) onToggle?.(item.id);
-            }}
             title={rowTitle}
-            tabIndex={0}
             role="group"
             aria-label={`${displayName}. ${requestPending ? "request in progress" : formatActivationItemStatusLabel(item)}.${rowTitle ? ` ${rowTitle}` : ""}`}
             aria-disabled={!isSelectable}
           >
             <input
               type="checkbox"
-              aria-label={`${selected ? "Unselect" : "Select"} ${displayName}`}
+              aria-label={`${selected ? "Unselect" : "Select"} ${displayName}, ${typeLabel(item.type)}, ${scope}`}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") { event.preventDefault(); onToggle?.(item.id); }
+              }}
               checked={selected}
               disabled={!isSelectable}
               onClick={(event) => event.stopPropagation()}
@@ -287,7 +311,7 @@ export function RoleList({
   );
 }
 
-function RemainingActivationTime({ activeUntil, onExpired }: { activeUntil: string; onExpired?: () => void }) {
+function RemainingActivationTime({ activeUntil, onExpired, untilStart }: { activeUntil: string; onExpired?: () => void; untilStart?: boolean }) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     let timeoutId: number | undefined;
@@ -306,6 +330,7 @@ function RemainingActivationTime({ activeUntil, onExpired }: { activeUntil: stri
 
   const remaining = formatRemainingActivationTime(activeUntil, now);
   if (!remaining) return null;
+  if (untilStart) return <time className="scheduled-countdown" dateTime={activeUntil}>in {remaining}</time>;
   return <time className="remaining-activation-time" dateTime={activeUntil} title="Remaining PIM activation time" aria-label={`${remaining} remaining on PIM activation`}>{remaining}</time>;
 }
 

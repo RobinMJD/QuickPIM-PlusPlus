@@ -2,9 +2,10 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildTargetCacheKey } from "../src/lib/access";
+import { BROWSER_SYNC_PENDING_PURGE_KEY } from "../src/lib/browserSync";
 import { DATA_CACHE_KEY } from "../src/lib/cache";
 import { POPUP_DRAFT_KEY } from "../src/lib/popupDraft";
-import { REQUEST_TRACKING_KEY } from "../src/lib/requestTracking";
+import { REQUEST_TRACKING_KEY, sanitizeTrackedRequestStore } from "../src/lib/requestTracking";
 import { DEFAULT_SETTINGS, SETTINGS_KEY } from "../src/lib/settings";
 import { MAX_USER_JUSTIFICATION_LENGTH } from "../src/lib/justifications";
 import { formatLocalDateTime } from "../src/lib/dateFormat";
@@ -129,7 +130,7 @@ function createBasicSettingsChrome(storageData: Record<string, unknown>, options
 }
 
 describe("settings Home page", () => {
-  test("opens on a home dashboard with grouped icon navigation and a GitHub changelog", async () => {
+  test("opens on a local dashboard and loads the GitHub changelog only on demand", async () => {
     document.body.innerHTML = '<div id="root"></div>';
     window.history.replaceState(null, "", "#home");
 
@@ -184,44 +185,32 @@ describe("settings Home page", () => {
     vi.resetModules();
     await import("../src/settings/main");
 
-    await waitFor(() => expect(document.body.textContent).toContain("QuickPIM++ is a local-first activation console"));
-    await waitFor(() => expect(document.body.textContent).toContain(`QuickPIM++ ${TEST_RELEASE_TAG}`));
-    expect(document.querySelector(".settings-header-version")?.textContent).toBe(`v${TEST_APP_VERSION}`);
-    expect(document.body.textContent).toContain("2026-05-18");
-    expect(document.body.textContent).not.toContain("5/18/2026");
-    expect(document.body.textContent).toContain("Set up role access, personalize the popup, configure activation, and manage local data.");
-    expect(document.body.textContent).toContain("Overview");
-    expect(document.body.textContent).toContain("Access");
-    expect(document.body.textContent).toContain("Activation");
-    expect(document.body.textContent).toContain("Personalization");
-    expect(document.body.textContent).toContain("Review");
-    expect(document.body.textContent).toContain("Data & Support");
-    expect(document.body.textContent).toContain("Product");
-
+    await waitFor(() => expect(document.body.textContent).toContain("Access overview"));
+    await waitFor(() => expect(document.querySelector(".workspace-sources")).toBeTruthy());
+    expect(document.querySelector(".workspace-version")?.textContent).toBe(`v${TEST_APP_VERSION}`);
+    expect(document.body.textContent).toContain("Upcoming access");
+    expect(document.body.textContent).toContain("Workspace");
+    expect(document.body.textContent).toContain("Preferences");
+    expect(document.body.textContent).toContain("Support");
     const navButtons = [...document.querySelectorAll(".settings-nav button")].map((button) => button.textContent?.trim());
     expect(navButtons).toEqual([
-      "Home",
-      "Role Access",
-      "Popup & Appearance",
-      "Names & Aliases",
-      "Activation & Notifications",
-      "Justifications",
-      "Bundles",
-      "Activity & Usage",
-      "Browser Sync",
-      "Diagnostics",
-      "Backup & Restore",
-      "Reset QuickPIM++",
-      "About"
+      "Overview", "Access", "Activity", "Bundles", "Appearance", "Requests", "Names & reasons", "Data & sync", "Diagnostics", "About"
     ]);
-    expect(navButtons.at(-1)).toBe("About");
-    expect(document.querySelectorAll(".settings-nav-icon")).toHaveLength(13);
+    expect(document.querySelectorAll(".settings-nav .settings-nav-icon")).toHaveLength(10);
+    expect(fetchMock).not.toHaveBeenCalled();
+    clickExactButton("About");
+    await waitFor(() => expect(getExactButton("Show changelog")).toBeTruthy());
+    expect(fetchMock).not.toHaveBeenCalled();
+    clickExactButton("Show changelog");
+    await waitFor(() => expect(document.body.textContent).toContain(`QuickPIM++ ${TEST_RELEASE_TAG}`));
+    expect(document.body.textContent).toContain("2026-05-18");
+    expect(document.body.textContent).not.toContain("5/18/2026");
     expect(fetchMock.mock.calls[0][0]).toBe(`https://api.github.com/repos/RobinMJD/QuickPIM-PlusPlus/releases/tags/${TEST_RELEASE_TAG}`);
   });
 
   test("uses cached GitHub changelog data without fetching again", async () => {
     document.body.innerHTML = '<div id="root"></div>';
-    window.history.replaceState(null, "", "#home");
+    window.history.replaceState(null, "", "#about");
 
     const storageData: Record<string, unknown> = {
       [SETTINGS_KEY]: createDefaultSettings(),
@@ -273,6 +262,8 @@ describe("settings Home page", () => {
     vi.stubGlobal("chrome", chromeMock);
     vi.resetModules();
     await import("../src/settings/main");
+    await waitFor(() => expect(getExactButton("Show changelog")).toBeTruthy());
+    clickExactButton("Show changelog");
 
     await waitFor(() => expect(document.body.textContent).toContain(`Cached ${TEST_RELEASE_TAG}`));
     expect(fetchMock).not.toHaveBeenCalled();
@@ -280,7 +271,7 @@ describe("settings Home page", () => {
 
   test("ignores cached changelog data from a different app release", async () => {
     document.body.innerHTML = '<div id="root"></div>';
-    window.history.replaceState(null, "", "#home");
+    window.history.replaceState(null, "", "#about");
 
     const storageData: Record<string, unknown> = {
       [SETTINGS_KEY]: createDefaultSettings(),
@@ -344,6 +335,8 @@ describe("settings Home page", () => {
     vi.stubGlobal("chrome", chromeMock);
     vi.resetModules();
     await import("../src/settings/main");
+    await waitFor(() => expect(getExactButton("Show changelog")).toBeTruthy());
+    clickExactButton("Show changelog");
 
     await waitFor(() => expect(document.body.textContent).toContain(`QuickPIM++ ${TEST_RELEASE_TAG}`));
     expect(document.body.textContent).not.toContain("Cached v2.1.0");
@@ -1005,7 +998,7 @@ describe("settings Access Setup page", () => {
     vi.resetModules();
     await import("../src/settings/main");
     await waitFor(() => expect(tokenRequests).toBeGreaterThanOrEqual(1));
-    await waitFor(() => expect(document.body.textContent).toContain("1 area(s)"));
+    await waitFor(() => expect(document.body.textContent).toContain("1 source needs"));
     openedTargets.length = 0;
 
     clickButton("Open missing portal pages");
@@ -1619,16 +1612,23 @@ describe("settings Activity page", () => {
 
     await waitFor(() => expect(document.body.textContent).toContain("RequestsHistory"));
     clickButton("History");
-    await waitFor(() => expect(document.body.textContent).toContain("Global Reader"));
-    expect(document.body.textContent).toContain("Security Group");
-    expect(document.querySelector('button[aria-label="Copy justification"]')).toBeTruthy();
+    await waitFor(() => expect(document.querySelectorAll(".activity-row")).toHaveLength(2));
+    expect(document.body.textContent).toContain("all accounts in this browser profile");
+    for (const hidden of ["Global Reader", "Security Group", "Review production change", "Portal token missing"])
+      expect(document.body.textContent).not.toContain(hidden);
+    expect(document.querySelector('button[aria-label="Copy justification"]')).toBeNull();
+    const search = document.querySelector<HTMLInputElement>('input[aria-label="Search activity"]')!;
+    setFieldValue(search, "production");
+    await waitFor(() => expect(document.querySelectorAll(".activity-row")).toHaveLength(0));
+    setFieldValue(search, "");
+    await waitFor(() => expect(document.querySelectorAll(".activity-row")).toHaveLength(2));
 
     const resultFilter = document.querySelector<HTMLSelectElement>('select[aria-label="Filter activity result"]')!;
     resultFilter.value = "failed";
     resultFilter.dispatchEvent(new Event("change", { bubbles: true }));
 
-    await waitFor(() => expect(document.body.textContent).not.toContain("Global Reader"));
-    expect(document.body.textContent).toContain("Security Group");
+    await waitFor(() => expect(document.querySelectorAll(".activity-row")).toHaveLength(1));
+    expect(document.querySelector(".activity-row")?.textContent).toContain("failed");
 
     clickButton("Clear history");
     await waitFor(() => expect(document.body.textContent).toContain("Clear the local activation and deactivation history?"));
@@ -1693,7 +1693,7 @@ describe("settings Activity page", () => {
         getManifest: () => TEST_MANIFEST,
         sendMessage: vi.fn(async (message: { action: string }) => {
           if (message.action === "getTokenStatus") {
-            return { success: true, data: { graph: { hasToken: false }, azureManagement: { hasToken: false } } };
+            return { success: true, data: { graph: { hasToken: true, tenantId: "tenant-1", principalId: "principal-1" }, azureManagement: { hasToken: false } } };
           }
           if (message.action === "refreshTrackedRequests") {
             return { success: true, data: activeStore };
@@ -1726,7 +1726,7 @@ describe("settings Activity page", () => {
     await waitFor(() => expect(document.body.textContent).toContain("Investigate production incident INC12345"));
     expect(document.body.textContent).toContain("Source computerAdmin laptop");
     expect(document.body.textContent).toContain("request-1");
-    expect(document.body.textContent).toContain("Pending approval");
+    expect(document.body.textContent).toContain("Awaiting approval");
     expect(document.body.textContent).toContain(formatLocalDateTime(request.requestedAt));
 
     const copyJustification = document.querySelector<HTMLButtonElement>('button[aria-label="Copy justification"]');
@@ -1747,6 +1747,7 @@ describe("settings Activity page", () => {
     await waitFor(() => expect(storageData[POPUP_DRAFT_KEY]).toMatchObject({
       selectedIds: ["pimGroup:group-1:member"],
       requestMode: "deactivate",
+      justification: "",
       isActivationReviewOpen: true
     }));
     await waitFor(() => expect(openPopup).toHaveBeenCalledOnce());
@@ -1765,7 +1766,10 @@ describe("settings justification guardrails", () => {
     vi.stubGlobal("chrome", chromeMock); vi.resetModules(); await import("../src/settings/main");
     await waitFor(() => expect(document.querySelector('input[placeholder="Reusable justification"]')).toBeTruthy());
     const input = document.querySelector<HTMLInputElement>('input[placeholder="Reusable justification"]')!;
-    setFieldValue(input, "Investigate incident one"); clickExactButton("Add");
+    await waitFor(() => expect(document.querySelector(".settings-layout")?.getAttribute("aria-busy")).toBe("false"));
+    setFieldValue(input, "Investigate incident one");
+    await waitFor(() => expect(getExactButton("Add").disabled).toBe(false));
+    clickExactButton("Add");
     await waitFor(() => expect(chromeMock.storage.local.set).toHaveBeenCalled());
     setFieldValue(input, "Prepare incident two"); releaseWrite();
     await waitFor(() => expect(storageData[SETTINGS_KEY]).toMatchObject({ savedJustifications: ["Investigate incident one"] }));
@@ -2351,7 +2355,7 @@ describe("settings dark mode", () => {
     vi.stubGlobal("chrome", chromeMock);
     vi.resetModules();
     await import("../src/settings/main");
-    await waitFor(() => expect(document.body.textContent).toContain("Enabled tabs"));
+    await waitFor(() => expect(document.body.textContent).toContain("Sources and bundles"));
     await waitFor(() => expect(storageListeners).toHaveLength(1));
     await waitFor(() => expect(document.querySelector(".settings-layout")?.getAttribute("aria-busy")).toBe("false"));
 
@@ -2571,7 +2575,7 @@ describe("settings dark mode", () => {
     duration.value = "2";
     duration.dispatchEvent(new Event("change", { bubbles: true }));
     await waitFor(() => expect(document.querySelector(".autosave-status")?.textContent).toContain("Changes pending"));
-    clickButton("Home");
+    clickExactButton("Overview");
 
     await waitFor(() => expect(storageData[SETTINGS_KEY]).toMatchObject({
       preferences: expect.objectContaining({ defaultDurationHours: 2 })
@@ -2613,7 +2617,7 @@ describe("settings dark mode", () => {
     vi.stubGlobal("chrome", chromeMock);
     vi.resetModules();
     await import("../src/settings/main");
-    await waitFor(() => expect(document.body.textContent).toContain("Enabled tabs"));
+    await waitFor(() => expect(document.body.textContent).toContain("Sources and bundles"));
 
     expect(document.body.textContent).not.toContain("Show advanced settings");
     expect(document.body.textContent).toContain("Show enablement details");
@@ -2641,10 +2645,10 @@ describe("settings dark mode", () => {
     expect(document.body.textContent).toContain("Background pre-refresh");
     expect(document.body.textContent).not.toContain("Request status notifications");
 
-    clickButton("Role Access");
+    clickExactButton("Access");
     await waitFor(() => expect(document.body.textContent).not.toContain("Background pre-refresh"));
 
-    clickButton("Activation & Notifications");
+    clickExactButton("Requests");
     await waitFor(() => expect(document.body.textContent).toContain("Activation and extension timing"));
     const requestNotificationsToggle = document.querySelector<HTMLInputElement>('input[aria-label="Notify me about request updates"]');
     expect(requestNotificationsToggle).toBeTruthy();
@@ -2865,7 +2869,8 @@ describe("settings dark mode", () => {
     await waitFor(() => expect(document.body.textContent).toContain("Dark mode"));
     await waitFor(() => expect(document.querySelector<HTMLInputElement>('input[aria-label="Show enablement details in popup"]')).toBeTruthy());
 
-    const darkModeToggle = document.querySelector<HTMLButtonElement>('button[role="switch"][aria-label="Dark mode"]');
+    const darkModeToggle = document.querySelector<HTMLInputElement>('input[type="radio"][value="dark"]');
+    const lightModeToggle = document.querySelector<HTMLInputElement>('input[type="radio"][value="light"]');
     const enablementDetailsToggle = document.querySelector<HTMLInputElement>('input[aria-label="Show enablement details in popup"]');
     const lastEnablementToggle = document.querySelector<HTMLInputElement>('input[aria-label="Show last enablement date in popup"]');
     const assignedRolesToggle = document.querySelector<HTMLInputElement>('input[aria-label="Show assigned active roles in popup"]');
@@ -2875,12 +2880,12 @@ describe("settings dark mode", () => {
     expect(lastEnablementToggle).toBeTruthy();
     expect(assignedRolesToggle).toBeTruthy();
     expect(showRemainingTimeToggle).toBeTruthy();
-    await waitFor(() => expect(darkModeToggle!.getAttribute("aria-checked")).toBe("true"));
-    expect(darkModeToggle!.textContent).toContain("Light mode");
-    expect(darkModeToggle!.textContent).toContain("Dark mode");
+    await waitFor(() => expect(darkModeToggle!.checked).toBe(true));
+    expect(darkModeToggle!.closest("label")!.textContent).toContain("Dark mode");
+    expect(lightModeToggle!.closest("label")!.textContent).toContain("Light mode");
     const colorThemeSection = darkModeToggle!.closest(".preference-section");
     const sourceSection = Array.from(document.querySelectorAll(".preference-section"))
-      .find((section) => section.textContent?.includes("Enabled tabs"));
+      .find((section) => section.textContent?.includes("Sources and bundles"));
     expect(colorThemeSection).toBeTruthy();
     expect(sourceSection).toBeTruthy();
     expect(colorThemeSection!.compareDocumentPosition(sourceSection!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
@@ -2890,6 +2895,8 @@ describe("settings dark mode", () => {
     expect(assignedRolesToggle!.checked).toBe(false);
     expect(showRemainingTimeToggle!.checked).toBe(true);
     darkModeToggle!.click();
+    expect(darkModeToggle!.checked).toBe(true);
+    lightModeToggle!.click();
     enablementDetailsToggle!.click();
     lastEnablementToggle!.click();
     assignedRolesToggle!.click();
@@ -2900,13 +2907,13 @@ describe("settings dark mode", () => {
         preferences: expect.objectContaining({ darkMode: false, showAssignedRoles: true, showRemainingActivationTime: false, showEnablementDetails: true, showLastEnablementDate: true })
       });
       expect(document.body.classList.contains("dark-mode")).toBe(false);
-      expect(darkModeToggle!.getAttribute("aria-checked")).toBe("false");
+      expect(darkModeToggle!.checked).toBe(false);
     });
     await waitFor(() => expect(document.querySelector(".autosave-status")?.textContent).toContain("Saved"));
     expect(document.body.textContent).not.toContain("Settings saved.");
   });
 
-  test("shows usage dates as yyyy-MM-dd in Activity & Usage", async () => {
+  test("shows usage dates as yyyy-MM-dd in Activity", async () => {
     document.body.innerHTML = '<div id="root"></div>';
     window.history.replaceState(null, "", "#activity");
 
@@ -2949,7 +2956,7 @@ describe("settings dark mode", () => {
     vi.resetModules();
     await import("../src/settings/main");
 
-    await waitFor(() => expect(document.body.textContent).toContain("Activity & Usage"));
+    await waitFor(() => expect(document.body.textContent).toContain("Follow submitted requests"));
     [...document.querySelectorAll(".activity-view-switch button")]
       .find((button) => button.textContent?.trim() === "Usage")
       ?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
@@ -3019,7 +3026,7 @@ describe("settings dark mode", () => {
     vi.resetModules();
     await import("../src/settings/main");
 
-    await waitFor(() => expect(document.body.textContent).toContain("Activity & Usage"));
+    await waitFor(() => expect(document.body.textContent).toContain("Follow submitted requests"));
     clickExactButton("History");
     await waitFor(() => expect(document.body.textContent).toContain("From Admin workstation"));
     expect(document.body.textContent).toContain("QP-12345678");
@@ -3068,7 +3075,7 @@ describe("settings dark mode", () => {
     vi.stubGlobal("chrome", chromeMock);
     vi.resetModules();
     await import("../src/settings/main");
-    await waitFor(() => expect(document.body.textContent).toContain("Enabled tabs"));
+    await waitFor(() => expect(document.body.textContent).toContain("Sources and bundles"));
 
     const azureRolesFeature = document.querySelector<HTMLInputElement>('input[aria-label="Enable Azure Roles feature"]');
     expect(azureRolesFeature).toBeTruthy();
@@ -3139,13 +3146,13 @@ describe("settings dark mode", () => {
     vi.stubGlobal("chrome", chromeMock);
     vi.resetModules();
     await import("../src/settings/main");
-    await waitFor(() => expect(document.body.textContent).toContain("Enabled tabs"));
+    await waitFor(() => expect(document.body.textContent).toContain("Sources and bundles"));
     await waitFor(() => expect(document.querySelector('.settings-layout')?.getAttribute("aria-busy")).toBe("false"));
 
     const azureFeature = document.querySelector<HTMLInputElement>('input[aria-label="Enable Azure Roles feature"]')!;
     await waitFor(() => expect(azureFeature.checked).toBe(false));
     azureFeature.click();
-    clickButton("Role Access");
+    clickExactButton("Access");
     await waitFor(() => expect(document.body.textContent).toContain("Access status & recovery"));
     clickButton("Open missing portal pages");
 
@@ -3174,7 +3181,7 @@ describe("settings journey safeguards", () => {
       ["#sources", "Popup & Appearance"],
       ["#defaults", "Activation & Notifications"],
       ["#automation", "Activation & Notifications"],
-      ["#activity", "Activity & Usage"],
+      ["#activity", "Activity"],
       ["#display", "Popup & Appearance"],
       ["#preferences", "Popup & Appearance"],
       ["#aliases", "Names & Aliases"],
@@ -3211,7 +3218,7 @@ describe("settings journey safeguards", () => {
     await waitFor(() => expect(confirm.disabled).toBe(false));
     confirm.click();
     await waitFor(() => expect(chromeMock.runtime.sendMessage).toHaveBeenCalledWith({ action: "resetExtensionData" }));
-    await waitFor(() => expect(document.body.textContent).toContain("All QuickPIM++ data was cleared"));
+    await waitFor(() => expect(document.body.textContent).toContain("Local QuickPIM++ data cleared"));
   });
 
   test("shows the full Microsoft tenant and owns learned-name cleanup under Names & Aliases", async () => {
@@ -3252,7 +3259,7 @@ describe("settings journey safeguards", () => {
 
     await waitFor(() => expect(document.querySelector(".access-identity-value")?.textContent).toContain("687bbaa1-7c7d-4e66-8aa1-4633a953046b"));
     expect([...document.querySelectorAll("button")].some((button) => button.textContent?.trim() === "Clear learned names")).toBe(false);
-    clickExactButton("Names & Aliases");
+    clickExactButton("Names & reasons");
     await waitFor(() => expect(getExactButton("Clear learned names")).toBeTruthy());
   });
 
@@ -3357,7 +3364,7 @@ describe("settings journey safeguards", () => {
     });
   });
 
-  test("renders only the selected Activity & Usage view", async () => {
+  test("renders only the selected Activity view", async () => {
     document.body.innerHTML = '<div id="root"></div>';
     window.history.replaceState(null, "", "#activity");
     const storageData: Record<string, unknown> = { [SETTINGS_KEY]: createDefaultSettings() };
@@ -3365,7 +3372,7 @@ describe("settings journey safeguards", () => {
     vi.resetModules();
     await import("../src/settings/main");
 
-    await waitFor(() => expect(document.body.textContent).toContain("Activity & Usage"));
+    await waitFor(() => expect(document.body.textContent).toContain("Follow submitted requests"));
     expect(document.body.textContent).not.toContain("History retention");
     expect(document.body.textContent).not.toContain("Usage counters");
     clickExactButton("History");
@@ -3418,6 +3425,24 @@ describe("settings journey safeguards", () => {
     fileInput.dispatchEvent(new Event("change", { bubbles: true }));
     await waitFor(() => expect(document.body.textContent).toContain("larger than 1 MiB"));
     expect(oversizedFile.text).not.toHaveBeenCalled();
+
+    const nearLimit = JSON.stringify({ preferences: { darkMode: true }, extra: "é".repeat((MAX_SETTINGS_BACKUP_BYTES - 60) / 2) });
+    const text = vi.fn(async () => nearLimit);
+    const nearLimitFile = { name: "compact.json", size: new TextEncoder().encode(nearLimit).length, text };
+    Object.defineProperty(fileInput, "files", { configurable: true, value: [nearLimitFile] });
+    setFieldValue(editor, partial);
+    await waitFor(() => expect(getExactButton("Reload saved").disabled).toBe(false));
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(text).not.toHaveBeenCalled();
+    expect(editor.value).toBe(partial);
+    fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+    await waitFor(() => expect(getExactButton("Apply loaded backup").disabled).toBe(false));
+    expect(editor.value.length).toBe(nearLimit.length);
+    confirm.mockRestore();
+    clickExactButton("Reload saved");
+    await waitFor(() => expect(getExactButton("Reload saved").disabled).toBe(true));
 
     const stagedJson = '{"preferences":{"darkMode":true}}';
     const stagedFile = {
@@ -3521,7 +3546,10 @@ describe("settings Browser Sync page", () => {
     expect(document.querySelector(".sync-section-heading")?.textContent).toContain("computer hostname");
     expect(document.querySelector(".sync-current-installation .sync-device-name-row")).toBeTruthy();
     expect(document.body.textContent).not.toContain("Last successful sync");
+    expect(runtime.sendMessage).not.toHaveBeenCalledWith({ action: "syncBrowserData" });
+    clickExactButton("Send & receive now");
     await waitFor(() => expect(runtime.sendMessage).toHaveBeenCalledWith({ action: "syncBrowserData" }));
+    await waitFor(() => expect(syncSwitch?.disabled).toBe(false));
     syncSwitch?.click();
     await waitFor(() => expect(syncSwitch?.getAttribute("aria-checked")).toBe("false"));
     expect(syncSwitch?.textContent).toContain("Off");
@@ -3570,9 +3598,7 @@ describe("settings Browser Sync page", () => {
         syncCalls += 1;
         return {
           success: true,
-          data: syncCalls === 1
-            ? baseStatus
-            : { ...baseStatus, lastError: "Microsoft Edge Sync rejected the write." }
+          data: { ...baseStatus, lastError: "Microsoft Edge Sync rejected the write." }
         };
       }
       if (message.action === "getTokenStatus") {
@@ -3587,9 +3613,10 @@ describe("settings Browser Sync page", () => {
     vi.resetModules();
     await import("../src/settings/main");
 
-    await waitFor(() => expect(syncCalls).toBe(1));
     await waitFor(() => expect(getExactButton("Send & receive now")).toBeTruthy());
+    expect(syncCalls).toBe(0);
     clickExactButton("Send & receive now");
+    await waitFor(() => expect(syncCalls).toBe(1));
     await waitFor(() => expect(document.body.textContent).toContain("Microsoft Edge Sync rejected the write."));
     expect(document.body.textContent).not.toContain("Saved in this browser's sync area. Open QuickPIM++ on the other computer");
   });
@@ -3620,7 +3647,7 @@ describe("settings Browser Sync page", () => {
 
     await waitFor(() => expect(document.querySelector<HTMLInputElement>("#sync-device-name")?.value).toBe("Admin Mac"));
     setFieldValue(document.querySelector<HTMLInputElement>("#sync-device-name")!, "Operations laptop");
-    clickExactButton("Home");
+    clickExactButton("Overview");
 
     await waitFor(() => expect(runtime.sendMessage).toHaveBeenCalledWith({
       action: "updateBrowserSyncDeviceName",
@@ -3856,5 +3883,155 @@ describe("settings message contrast", () => {
     expect(identityValueRule).toContain("min-width: 0;");
     expect(identityValueRule).toContain("overflow-wrap: anywhere;");
     expect(identityValueRule).toContain("word-break: break-word;");
+  });
+});
+
+describe("Settings focused actions", () => {
+  test("Overview keeps scheduled access visible when the start passes without confirmation", async () => {
+    document.body.innerHTML = '<div id="root"></div>';
+    window.history.replaceState(null, "", "#home");
+    const now = Date.now();
+    const ago = (seconds: number) => new Date(now - seconds * 1_000).toISOString();
+    const request = {
+      itemId: "pimGroup:ops:member", action: "activate", itemType: "pimGroup", tenantId: "tenant", principalId: "account",
+      requestedAt: ago(300), updatedAt: ago(290), checkCount: 1, status: "scheduled", activeUntil: ago(-900)
+    };
+    const mock = createBasicSettingsChrome({ [SETTINGS_KEY]: createDefaultSettings(), [REQUEST_TRACKING_KEY]: {
+      version: 1, requests: [
+        { ...request, itemName: "Upcoming", requestId: "upcoming", activeFrom: ago(-120) },
+        { ...request, itemName: "Confirming", requestId: "confirming", activeFrom: ago(15) },
+        { ...request, itemName: "Unconfirmed", requestId: "unconfirmed", activeFrom: ago(120) },
+        { ...request, itemName: "Ended", requestId: "ended", activeFrom: ago(120), activeUntil: ago(60) }
+      ]
+    } });
+    const runtime = mock.runtime as { sendMessage: ReturnType<typeof vi.fn> };
+    runtime.sendMessage = vi.fn(async () => ({
+      success: true, data: { graph: { hasToken: true, tenantId: "tenant", principalId: "account" }, azureManagement: { hasToken: false } }
+    }));
+    vi.stubGlobal("chrome", mock);
+    vi.resetModules();
+    await import("../src/settings/main");
+    await waitFor(() => expect(document.querySelectorAll(".workspace-upcoming-row")).toHaveLength(3));
+    expect(document.querySelector(".workspace-upcoming .scheduled")?.textContent).toContain("Scheduled");
+    expect(document.querySelector(".workspace-upcoming .provisioning")).toBeTruthy();
+    expect(document.querySelector(".workspace-upcoming .statusUnavailable")).toBeTruthy();
+    expect(document.querySelector(".workspace-upcoming .active")).toBeNull();
+    expect(document.querySelector(".workspace-upcoming")?.textContent).not.toContain("Ended");
+  });
+
+  test("reset reports a pending shared purge separately from successful local cleanup", async () => {
+    document.body.innerHTML = '<div id="root"></div>';
+    window.history.replaceState(null, "", "#reset");
+    const mock = createBasicSettingsChrome({
+      [SETTINGS_KEY]: createDefaultSettings(),
+      [BROWSER_SYNC_PENDING_PURGE_KEY]: { version: 1, pending: true }
+    });
+    vi.stubGlobal("chrome", mock);
+    vi.resetModules();
+    await import("../src/settings/main");
+    await waitFor(() => expect(getExactButton("Erase all extension data")).toBeTruthy());
+    clickExactButton("Erase all extension data");
+    await waitFor(() => expect(document.body.textContent).toContain("delete the shared sync copy"));
+    document.querySelector<HTMLInputElement>('.reset-extension-confirmation input[type="checkbox"]')!.click();
+    await waitFor(() => expect(getExactButton("Erase everything").disabled).toBe(false));
+    clickExactButton("Erase everything");
+    await waitFor(() => expect(document.body.textContent).toContain("Local QuickPIM++ data cleared. Shared deletion is pending."));
+  });
+
+  test("Overview checks only the selected source and leaves unrelated portal tabs alone", async () => {
+    document.body.innerHTML = '<div id="root"></div>';
+    window.history.replaceState(null, "", "#home");
+    const mock = createBasicSettingsChrome({ [SETTINGS_KEY]: createDefaultSettings() });
+    const runtime = mock.runtime as { sendMessage: ReturnType<typeof vi.fn> };
+    const tokens = { graph: { hasToken: true, tenantId: "tenant", principalId: "account" }, azureManagement: { hasToken: false } };
+    runtime.sendMessage = vi.fn(async (message: { action: string }) => {
+      if (message.action === "getTokenStatus") return { success: true, data: tokens };
+      if (message.action === "getActivationSnapshot") return { success: true, data: {
+        eligible: { items: [], errors: [] }, active: { items: [], errors: [] }, tokenStatus: tokens
+      } };
+      return { success: true, data: true };
+    });
+    vi.stubGlobal("chrome", mock);
+    vi.resetModules();
+    await import("../src/settings/main");
+    await waitFor(() => expect(document.querySelector('[aria-label="Check status for PIM Groups"]')).toBeTruthy());
+    document.querySelector<HTMLButtonElement>('[aria-label="Check status for PIM Groups"]')!.click();
+    await waitFor(() => expect(runtime.sendMessage).toHaveBeenCalledWith({
+      action: "getActivationSnapshot", targets: ["pimGroup"], refresh: "all"
+    }));
+    expect(runtime.sendMessage).not.toHaveBeenCalledWith(expect.objectContaining({ action: "openPortalRecoveryTabs" }));
+    expect(runtime.sendMessage.mock.calls.filter(([message]) => message.action === "getActivationSnapshot")).toHaveLength(1);
+  });
+
+  test("Activity suppresses foreign requests and checks just the selected row", async () => {
+    document.body.innerHTML = '<div id="root"></div>';
+    window.history.replaceState(null, "", "#activity");
+    const request = {
+      itemId: "directoryRole:reader:/", action: "activate", itemType: "directoryRole", tenantId: "tenant", principalId: "account",
+      requestedAt: new Date().toISOString(), updatedAt: new Date().toISOString(), checkCount: 1, status: "pendingApproval"
+    };
+    const store = { version: 1, requests: [
+      { ...request, itemName: "Reader", requestId: "request-1", operationId: "operation-1" },
+      { ...request, itemName: "Auditor", requestId: "request-2" },
+      { ...request, itemName: "Other account", principalId: "another", requestId: "request-3", operationId: "operation-3" },
+      { ...request, itemName: "Other tenant", tenantId: "another", requestId: "request-4", operationId: "operation-4" }
+    ] };
+    const settings = createDefaultSettings();
+    settings.activityHistory = [1, 3, 4].map((n) => ({
+      id: `operation-${n}:activate:tenant:tenant:directoryRole:reader:/:success`,
+      itemId: "tenant:tenant:directoryRole:reader:/", action: "activate", itemType: "directoryRole", tenantId: "tenant",
+      result: "success", requestedAt: request.requestedAt, itemName: `History ${n}`, justification: `Private reason ${n}`
+    }));
+    const mock = createBasicSettingsChrome({ [SETTINGS_KEY]: settings, [REQUEST_TRACKING_KEY]: store });
+    const runtime = mock.runtime as { sendMessage: ReturnType<typeof vi.fn> };
+    runtime.sendMessage = vi.fn(async (message: { action: string }) => {
+      if (message.action === "getTokenStatus") return {
+        success: true, data: { graph: { hasToken: true, tenantId: "tenant", principalId: "account" }, azureManagement: { hasToken: false } }
+      };
+      return { success: true, data: message.action === "refreshTrackedRequests" ? store : [] };
+    });
+    vi.stubGlobal("chrome", mock);
+    vi.resetModules();
+    await import("../src/settings/main");
+    await waitFor(() => expect(document.querySelectorAll(".request-row")).toHaveLength(2));
+    expect(document.body.textContent).not.toContain("Other account");
+    document.querySelector<HTMLButtonElement>('[aria-label="Check status for Reader"]')!.click();
+    await waitFor(() => expect(runtime.sendMessage).toHaveBeenCalledWith({
+      action: "refreshTrackedRequests", requestIds: [sanitizeTrackedRequestStore(store).requests.find((item) => item.requestId === "request-1")!.id]
+    }));
+    expect(runtime.sendMessage).not.toHaveBeenCalledWith(expect.objectContaining({ action: "syncBrowserData" }));
+    clickExactButton("History");
+    await waitFor(() => expect(document.body.textContent).toContain("Private reason 1"));
+    expect(document.body.textContent).not.toContain("Private reason 3");
+    expect(document.body.textContent).not.toContain("Private reason 4");
+    expect(document.querySelectorAll('button[aria-label="Copy justification"]')).toHaveLength(1);
+  });
+
+  test("an actual merged restore replaces the editor with authoritative saved requests", async () => {
+    document.body.innerHTML = '<div id="root"></div>';
+    window.history.replaceState(null, "", "#backup");
+    const mock = createBasicSettingsChrome({ [SETTINGS_KEY]: createDefaultSettings() });
+    const runtime = mock.runtime as { sendMessage: ReturnType<typeof vi.fn> };
+    const previous = mock.runtime.sendMessage;
+    runtime.sendMessage = vi.fn(async (message: { action: string; settings?: unknown }) => {
+      if (message.action !== "restoreSettingsBackup") return previous(message);
+      return { success: true, data: { settings: message.settings, trackedRequests: { version: 1, requests: [{
+        requestId: "protected", itemId: "directoryRole:reader:/", itemName: "Protected request", action: "activate",
+        itemType: "directoryRole", tenantId: "tenant", principalId: "account", requestedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(), status: "pendingApproval", checkCount: 1
+      }] } } };
+    });
+    vi.stubGlobal("chrome", mock);
+    vi.resetModules();
+    await import("../src/settings/main");
+    await waitFor(() => expect(document.querySelector(".code-box")).toBeTruthy());
+    const editor = document.querySelector<HTMLTextAreaElement>(".code-box")!;
+    expect(editor.closest("details")!.open).toBe(false);
+    setFieldValue(editor, '{"preferences":{"darkMode":true},"trackedRequests":{"version":1,"requests":[]}}');
+    await waitFor(() => expect(document.querySelector('[aria-label="Restore preview"]')).toBeTruthy());
+    clickExactButton("Save changes");
+    await waitFor(() => expect(editor.value).toContain("Protected request"));
+    expect(getExactButton("Save changes").disabled).toBe(true);
+    expect(document.querySelector('[aria-label="Restore preview"]')).toBeNull();
   });
 });

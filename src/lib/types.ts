@@ -1,11 +1,11 @@
 export type ActivationItemType = "directoryRole" | "azureRole" | "pimGroup";
-export type ActivationStatus = "eligible" | "active" | "pendingApproval";
+export type ActivationStatus = "eligible" | "active" | "pendingApproval" | "scheduled";
 export type ActiveAssignmentType = "activated" | "assigned" | "unknown";
 export type SortMode = "name" | "lastUsed" | "activationCount" | "scope";
 export type SortDirection = "ascending" | "descending";
 export type RoleTab = ActivationItemType;
-export type PopupTab = RoleTab | "bundles";
-export type QuickPimFeature = PopupTab;
+export type QuickPimFeature = RoleTab | "bundles";
+export type PopupTab = QuickPimFeature | "all";
 export type TokenKind = "graph" | "azureManagement";
 export type AccessSetupTarget = ActivationItemType;
 export type AccessCapabilityStatus = "ready" | "needsPortalRefresh" | "limited";
@@ -201,6 +201,7 @@ export interface TrackedPimRequestStore {
 export interface ApprovalStatusResult {
   status: TrackedPimRequestStatus;
   activeItem?: ActivationItem;
+  pendingItem?: ActivationItem;
 }
 
 export interface QuickPimPreferences {
@@ -230,7 +231,10 @@ export interface CachedActivationEntry {
   items: ActivationItem[];
   errors: string[];
   fetchedAt: number;
+  namesFetchedAt?: number;
   refreshStartedAt?: number;
+  /** Includes cancelled rows so an older list read cannot bring them back. */
+  rowCheckedAt?: Record<string, number>;
   cacheKey?: string;
   diagnostics?: AccessDiagnostic[];
   truncated?: boolean;
@@ -350,6 +354,8 @@ export interface ActivationSnapshot {
   eligibleByTarget?: Partial<Record<AccessSetupTarget, ActivationDataResult>>;
   activeByTarget?: Partial<Record<AccessSetupTarget, ActivationDataResult>>;
   tokenStatus?: TokenStatus;
+  /** Source revisions persisted by the background worker, if requested. */
+  refreshed?: Partial<Record<AccessSetupTarget, { startedAt: number; eligible: boolean; active: boolean }>>;
 }
 
 export interface ActivationRequest {
@@ -460,6 +466,8 @@ export interface BundleExpansion {
 
 export interface DirectoryRoleApi {
   id?: string;
+  isValidationOnly?: boolean;
+  createdDateTime?: string;
   roleDefinitionId?: string;
   principalId?: string;
   directoryScopeId?: string;
@@ -570,6 +578,8 @@ export interface AzureRoleApi {
 
 export interface PimGroupApi {
   id?: string;
+  isValidationOnly?: boolean;
+  createdDateTime?: string;
   groupId?: string;
   principalId?: string;
   accessId?: "member" | "owner";

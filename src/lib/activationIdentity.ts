@@ -6,6 +6,13 @@ export function getActivationItemIdentity(item: ActivationItem): string {
   return tenantId ? `tenant:${tenantId}:${legacyIdentity}` : legacyIdentity;
 }
 
+// Keep a current assignment and its upcoming requests separate until the
+// popup chooses which one to display for this role and scope.
+export function getActivationRecordKey(item: ActivationItem, identity: string): string {
+  if (item.status !== "scheduled" && item.status !== "pendingApproval") return identity;
+  return JSON.stringify([identity, item.status, item.pendingApprovalRequestId || item.activeFrom]);
+}
+
 export function getLegacyActivationItemIdentity(item: ActivationItem): string {
   if (item.type === "directoryRole") {
     return `directoryRole:${item.roleDefinitionId.toLowerCase()}:${normalizeResourcePath(item.directoryScopeId)}`;

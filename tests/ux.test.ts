@@ -10,6 +10,7 @@ import {
   getTargetEntriesFromCache,
   isCacheEntryFresh,
   mergeDataCachesForSave,
+  replaceApprovalOverlay,
   sanitizeDataCache,
   splitActivationResultByTarget,
   updateCacheFromTargetResults
@@ -501,6 +502,69 @@ describe("popup cache helpers", () => {
     expect(status.entry).toBeUndefined();
   });
 
+  test("keeps scheduled PIM group requests across cache reloads and rechecks them at the start boundary", () => {
+    const fetchedAt = Date.now();
+    const start = fetchedAt + 60_000;
+    const end = start + 5 * 60_000;
+    const scheduled: ActivationItem = {
+      ...normalizePimGroup({ groupId: "group-1", principalId: "user-1", accessId: "member" }),
+      tenantId: "tenant-1",
+      status: "scheduled",
+      activeFrom: new Date(start).toISOString(),
+      activeUntil: new Date(end).toISOString(),
+      pendingApprovalRequestId: "portal-request"
+    };
+    const cacheKey = "graphPimGroup:tenant-1:user-1:scope-signature";
+    const updated = updateCacheFromTargetResults(
+      {}, "active", ["pimGroup"], { pimGroup: { items: [scheduled], errors: [] } }, fetchedAt, { pimGroup: cacheKey }
+    );
+    const saved = mergeDataCachesForSave({}, updated);
+    const cache = sanitizeDataCache(JSON.parse(JSON.stringify(saved)), fetchedAt);
+    const statusAt = (now: number) => getTargetCacheStatus({
+      cache, bucket: "active", target: "pimGroup", cacheKey, now, freshTtlMs: DEFAULT_ACTIVE_CACHE_TTL_MS
+    });
+
+    expect(statusAt(start - 1).isFresh).toBe(true);
+    const due = statusAt(start);
+    expect(due.isUsable).toBe(true);
+    expect(due.isFresh).toBe(false);
+    expect(due.entry?.items).toMatchObject([{
+      status: "scheduled",
+      activeFrom: scheduled.activeFrom,
+      activeUntil: scheduled.activeUntil,
+      pendingApprovalRequestId: "portal-request"
+    }]);
+    expect(statusAt(end).entry?.items).toEqual([]);
+  });
+
+  test("canceling a schedule removes its matching instance across ISO formats and preserves other requests", () => {
+    const request = { ...directoryRole, status: "scheduled" as const, pendingApprovalRequestId: "request",
+      activeFrom: "2026-07-14T12:00:00.000Z" };
+    const instance = { ...request, pendingApprovalRequestId: undefined, activeFrom: "2026-07-14T14:00:00+02:00" };
+    const others: ActivationItem[] = [
+      { ...instance, activeFrom: "2026-07-14T16:00:00Z" },
+      { ...request, pendingApprovalRequestId: "another" },
+      { ...request, principalId: "other-user" },
+      { ...directoryRole, status: "pendingApproval" }
+    ];
+    expect(replaceApprovalOverlay([request, instance, ...others], request)).toEqual(others);
+  });
+
+  test("corrects future active instances from older caches without showing scheduled administrative grants", () => {
+    const now = Date.now();
+    const future = { ...directoryRole, status: "active" as const, activeFrom: new Date(now + 60_000).toISOString() };
+    const state = getTargetCacheStatus({
+      cache: { activeByTarget: { directoryRole: { items: [
+        { ...future, activeAssignmentType: "activated" },
+        { ...future, activeAssignmentType: "assigned" },
+        { ...future, activeAssignmentType: "unknown" }
+      ], errors: [], fetchedAt: now } } },
+      bucket: "active", target: "directoryRole", now, freshTtlMs: DEFAULT_ACTIVE_CACHE_TTL_MS
+    });
+    expect(state.isFresh).toBe(false);
+    expect(state.entry?.items).toMatchObject([{ status: "scheduled", activeAssignmentType: "activated" }]);
+  });
+
   test("expires active rows at their Microsoft end time before the cache TTL", () => {
     const now = Date.parse("2026-05-18T12:45:00.000Z");
     const status = getTargetCacheStatus({
@@ -824,7 +888,7 @@ describe("popup model helpers", () => {
     expect(getActivationStatusTitle({ ...directoryRole, status: "pendingApproval", activationRequirements: { approval: true } })).toBe(
       "Activation request is waiting for approval."
     );
-    expect(formatActivationStatusLabel("pendingApproval")).toBe("Pending approval");
+    expect(formatActivationStatusLabel("pendingApproval")).toBe("Awaiting approval");
   });
 
   test("only requests activation metadata fields required by selected items", () => {

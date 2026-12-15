@@ -1,14 +1,11 @@
-PURPOSE: QuickPIM++ lists, activates, extends and deactivates Microsoft PIM access from one popup.
+QuickPIM++ lets users request, monitor and disable temporary Microsoft PIM access.
 
-REQUIRED: Install the submitted Edge package. Use an authorized work/school account in a PIM-licensed Entra tenant with an ELIGIBLE Entra role. Personal accounts and permanent active assignments cannot test activation. Use the same Edge profile for extension and portal. No app registration or token entry is needed. No shared test account or demo roles are supplied.
+Use the submitted Edge package in a test profile. For a live test, use an authorized work or school account with a PIM license and an eligible Entra role in a test tenant. Personal accounts and permanent assignments alone cannot activate access. No shared credentials, app registration or manual token entry are needed.
 
-TEST:
-1. Pin QuickPIM++. Sign in at https://entra.microsoft.com/ and confirm eligibility in PIM > My roles.
-2. Popup > Settings > Role Access > Open missing portal pages. Complete Microsoft sign-in/MFA/tenant selection if asked. Return and use Recheck now if needed.
-3. Popup > Entra Roles > Refresh. Select an eligible role > Continue. Choose Activation time and fill required justification/ticket fields. Example reason: Microsoft Edge certification: verify temporary activation of the test account role. Generic "test" is rejected.
-4. Click Activate 1 selected. This sends a REAL PIM request. The form returns to selection; View requests shows item, scope, duration, parameters and Microsoft status. Awaiting approval is expected if policy requires it.
-5. Close/reopen during a request: the SAME operation remains in Requests. Submit another eligible item while it runs. Conflicting item/scope requests are blocked. Verify in Settings > Activity & Usage and Microsoft PIM.
-6. Restart Edge: accepted/uncertain writes are not resent. Never-sent items wait for original-account access and may resume within 15 minutes.
-7. Select an active PIM item > Continue > Disable 1 selected. An early five-minute-minimum rejection offers a cancellable Retry automatically at ... . Activity offers Extend for supported active requests.
+1. Pin the extension. Without signing in, open Settings (gear) > Appearance. Switch themes and confirm Sources and bundles lists Entra Roles, PIM Groups and Azure Roles. Without tenant access the popup offers Load roles.
+2. In the same profile, sign in at https://entra.microsoft.com/ and confirm eligibility under PIM > My roles. Open QuickPIM++ > Load roles. Complete any sign-in, MFA or tenant prompt. For missing access use Settings > Access > Open missing portal pages, then Recheck now.
+3. Search for the role under All sources. Check its scope, select it and choose Review activation. Confirm the account and duration. Supply required ticket fields and a specific reason such as "Verify temporary access for the approved Edge certification test." Stop here to avoid a live request.
+4. Only with authorization, click Activate 1 item. View requests shows progress. Closing the popup leaves the request running. Open Settings > Activity to follow the request. Awaiting approval is expected when policy requires it. Use the row refresh icon to check just this item. Scheduled access shows its start time. Confirm active access in Microsoft PIM.
+5. For a confirmed PIM activation, select Active and the assignment. Choose Review deactivation > Disable 1 item. If Microsoft requires five minutes, wait or use the offered retry.
 
-PIM Groups/Azure Roles need separate eligibility; enable them in Settings > Popup & Appearance. Missing access shows empty/access states. Licensing, MFA and approval remain enforced. No developer backend.
+This update combines sources in one list with distinct role, group and cloud icons. PIM Groups and Azure Roles require separate eligibility. Microsoft approval and sign-in policies still apply.

@@ -48,27 +48,42 @@ export function getPreRefreshTargets(options: {
   const targetCacheKeys = buildTargetCacheKeys(options.tokenStatus, options.enabledTargets);
 
   return options.enabledTargets.filter((target) => {
-    if (!hasUsableTokenForTarget(options.tokenStatus, target)) {
-      return false;
-    }
-    const eligible = getTargetCacheStatus({
-      cache: options.cache,
-      bucket: "eligible",
-      target,
-      cacheKey: targetCacheKeys[target],
-      now,
-      freshTtlMs: DEFAULT_ELIGIBLE_CACHE_TTL_MS
-    });
-    const active = getTargetCacheStatus({
-      cache: options.cache,
-      bucket: "active",
-      target,
-      cacheKey: targetCacheKeys[target],
-      now,
-      freshTtlMs: DEFAULT_ACTIVE_CACHE_TTL_MS
-    });
-    return !eligible.isFresh || !active.isFresh;
+    if (!hasUsableTokenForTarget(options.tokenStatus, target)) return false;
+    const plan = getTargetRefreshPlan(options.cache, target, targetCacheKeys[target]!, now);
+    return plan.eligible || plan.active;
   });
+}
+
+export function getTargetRefreshPlan(
+  cache: QuickPimDataCache,
+  target: AccessSetupTarget,
+  cacheKey: string,
+  now: number,
+  force = false
+) {
+  const options = { cache, target, cacheKey, now };
+  const eligible = getTargetCacheStatus({ ...options, bucket: "eligible", freshTtlMs: DEFAULT_ELIGIBLE_CACHE_TTL_MS });
+  const active = getTargetCacheStatus({ ...options, bucket: "active", freshTtlMs: DEFAULT_ACTIVE_CACHE_TTL_MS });
+  const knownNames = [];
+  let reusedNamesAt: number | undefined;
+  if (!force && target !== "azureRole") {
+    for (const entry of [cache.activeByTarget?.[target], cache.eligibleByTarget?.[target]]) {
+      if (entry?.cacheKey !== cacheKey || !entry.items.length) continue;
+      const fetchedAt = entry.namesFetchedAt ?? entry.fetchedAt;
+      if (!fetchedAt || now - fetchedAt >= DEFAULT_ELIGIBLE_CACHE_TTL_MS) continue;
+      knownNames.push(...entry.items);
+      reusedNamesAt = Math.min(fetchedAt, reusedNamesAt ?? fetchedAt);
+    }
+  }
+  return {
+    eligible: force || !eligible.isFresh,
+    active: force || !active.isFresh,
+    cachedEligible: eligible.entry,
+    cachedActive: active.entry,
+    // A name can outlive an assignment status. Never reuse status or timestamps here.
+    knownNames,
+    reusedNamesAt
+  };
 }
 
 function hasUsableTokenForTarget(tokenStatus: TokenStatus, target: AccessSetupTarget): boolean {

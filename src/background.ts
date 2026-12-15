@@ -5,6 +5,7 @@ import {
   buildRolePolicyRequirementMap,
   buildActivationRequest,
   getActiveUntilFromScheduleInfo,
+  getAssignmentStatus,
   getRoleDefinitionLookupKeys,
   normalizeActiveAssignmentType,
   normalizeAzureRole,
@@ -37,22 +38,24 @@ import {
   saveReferenceData
 } from "./lib/referenceData";
 import {
+  DEFAULT_ACTIVE_CACHE_TTL_MS,
   invalidateActiveCacheTargets,
+  isCacheEntryFresh,
   loadDataCache,
   saveApprovalOverlay,
-  saveDataCache,
-  splitActivationResultByTarget,
-  updateCacheFromTargetResults
+  saveRefreshedPolicies,
+  saveTargetRefresh
 } from "./lib/cache";
 import {
   buildNameLookupDiagnostic,
-  buildTargetCacheKeys,
+  buildTargetCacheKey,
   classifyAccessFailure,
   hasRequiredPortalToken
 } from "./lib/access";
 import {
   PRE_REFRESH_ALARM_NAME,
   getPreRefreshTargets,
+  getTargetRefreshPlan,
   shouldSkipPreRefresh,
   syncPreRefreshAlarm
 } from "./lib/preRefresh";
@@ -65,7 +68,7 @@ import {
   createTrackedPimRequest,
   findTrackedRequestActiveAssignment,
   getDueTrackedRequests,
-  getActivationRequestItemStatus,
+  getPendingActivationRequest,
   getEffectiveTrackedRequestStatus,
   getPendingTrackedRequestCount,
   getRequestTrackingMaintenanceTime,
@@ -75,10 +78,10 @@ import {
   isEndedActivationRequestStatus,
   loadTrackedRequests,
   markTrackedRequestCheckFailure,
+  readGraphTrackingPayloads,
   reconcileTrackedRequestWithActiveAssignments,
   needsActiveAssignmentReconciliation,
   mergeTrackedRequestCheck,
-  normalizeTrackedRequestStatus,
   reconcileCompletedDeactivations,
   trackedRequestIsContinuationOf,
   mergeRestoredTrackedRequests,
@@ -157,6 +160,7 @@ import {
 import {
   activationItemIdentitiesMatch,
   getActivationItemIdentity,
+  getActivationRecordKey,
   normalizeActivationItemId
 } from "./lib/activationIdentity";
 import {
@@ -183,15 +187,14 @@ import {
 } from "./lib/requestExtension";
 import {
   formatUnknownWriteOutcome,
-  isAmbiguousMicrosoftWriteFailure,
-  isTransientMicrosoftFailure
+  isAmbiguousMicrosoftWriteFailure
 } from "./lib/requestOutcome";
 import {
   DEACTIVATION_RETRY_ALARM, acceptDeactivationRetry, cancelDeactivationRetry,
   loadDeactivationRetries, offerDeactivationRetry, recoverInterruptedDeactivationRetries,
   runDueDeactivationRetries, isMinimumActiveDurationMessage, type DeactivationRetry
 } from "./lib/deactivationRetry";
-import { retryOnceIf } from "./lib/retry";
+import { readBackoffMs, readWithBackoff, rememberReadBackoff, retryFailedRead } from "./lib/readRetry";
 import {
   clearStoredTokens,
   getStoredTokensFromSession,
@@ -230,7 +233,6 @@ import type {
   ActivationResult,
   ActivationSnapshot,
   ActivationResponse,
-  ActivationStatus,
   AccessDiagnostic,
   AccessSetupTarget,
   AzureRoleApi,
@@ -256,6 +258,7 @@ interface ActivationSubmissionOptions {
   continuationOfRequestId?: string;
   operationId?: string;
   suppressDeactivationRetryOffer?: boolean;
+  revalidatePolicy?: boolean;
 }
 interface ActivationWriteResponse {
   payload: unknown;
@@ -324,7 +327,6 @@ const REQUEST_PORTAL_RECOVERY_WAIT_TIMEOUT_MS = 90_000;
 const REQUEST_PORTAL_RECOVERY_POLL_INTERVAL_MS = 750;
 const TARGET_SNAPSHOT_TIMEOUT_MS = 22_000;
 const GRAPH_BATCH_REQUEST_LIMIT = 20;
-const TRANSIENT_READ_RETRY_DELAY_MS = 250;
 let portalTokenRefreshInFlight: Promise<PortalTokenRefreshResult> | undefined;
 let requestTrackingMaintenanceInFlight: Promise<TrackedPimRequestStore> | undefined;
 let requestTrackingMaintenanceFollowUp: Promise<TrackedPimRequestStore> | undefined;
@@ -344,6 +346,7 @@ let extensionResetInProgress = false;
 let suppressBackgroundStorageEventsUntil = 0;
 const bestEffortTasks = new Set<Promise<unknown>>();
 const requestOperationTasks = new Map<string, { fingerprint: string; task: Promise<ActivationResponse> }>();
+const requestRecoveryChecks = new Map<string, { repeat: boolean; task: Promise<void> }>();
 let deactivationRetryTask: Promise<void> | undefined;
 let deactivationRetryInitialization: Promise<void> | undefined;
 let deactivationRetryAlarmUpdates: Promise<void> = Promise.resolve();
@@ -843,8 +846,10 @@ async function performTrackedRequestMaintenance(
     ]);
   }
 
+  // Keep the stored schedule until we observe a matching assignment. Its
+  // effective status changes with the clock, even when no network is available.
   const hasEffectiveStatusChanges = initialStore.requests.some(
-    (request) => getEffectiveTrackedRequestStatus(request, now) !== request.status
+    (request) => request.status !== "scheduled" && getEffectiveTrackedRequestStatus(request, now) !== request.status
   );
   const hasRetryableExtension = reconcileTrackedExtensionSources(initialStore, now) !== initialStore;
   const updatedStore = updates.size || hasEffectiveStatusChanges || hasRetryableExtension
@@ -855,6 +860,7 @@ async function performTrackedRequestMaintenance(
         if (update) {
           return mergeTrackedRequestCheck(request, update);
         }
+        if (request.status === "scheduled") return request;
         const effectiveStatus = getEffectiveTrackedRequestStatus(request, now);
         return effectiveStatus === request.status
           ? request
@@ -884,20 +890,14 @@ async function pollDirectoryTrackedRequests(
   if (!token || !trackable.length) return;
 
   try {
-    const payloads = await fetchAllPages<Record<string, unknown>>(
+    const fetchOne = (request: TrackedPimRequest) => fetchJson<Record<string, unknown>>(
+      graphApiUrl(`/v1.0/roleManagement/directory/roleAssignmentScheduleRequests/${encodePathSegment(request.requestId)}`), token
+    );
+    const payloads = await readGraphTrackingPayloads(trackable, fetchOne, () => fetchAllPages<Record<string, unknown>>(
       graphApiUrl("/v1.0/roleManagement/directory/roleAssignmentScheduleRequests/filterByCurrentUser(on='principal')"),
       token
-    );
-    await updateRequestsFromPayloadCollection(
-      trackable,
-      payloads,
-      updates,
-      now,
-      (request) => fetchJson<Record<string, unknown>>(
-        graphApiUrl(`/v1.0/roleManagement/directory/roleAssignmentScheduleRequests/${encodePathSegment(request.requestId)}`),
-        token
-      )
-    );
+    ));
+    await updateRequestsFromPayloadCollection(trackable, payloads, updates, now, trackable.length > 1 ? fetchOne : undefined);
   } catch (error) {
     for (const request of trackable) {
       updates.set(request.id, markTrackedRequestCheckFailure(request, error, now));
@@ -929,20 +929,14 @@ async function pollPimGroupTrackedRequests(
   await mapWithConcurrency([...byPrincipal.entries()], REQUEST_TRACKING_GRAPH_CONCURRENCY, async ([principalId, principalRequests]) => {
     try {
       const filter = new URLSearchParams({ "$filter": `principalId eq '${escapeODataString(principalId)}'` });
-      const payloads = await fetchAllPages<Record<string, unknown>>(
+      const fetchOne = (request: TrackedPimRequest) => fetchJson<Record<string, unknown>>(
+        graphApiUrl(`/v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleRequests/${encodePathSegment(request.requestId)}`), token
+      );
+      const payloads = await readGraphTrackingPayloads(principalRequests, fetchOne, () => fetchAllPages<Record<string, unknown>>(
         graphApiUrl(`/v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleRequests?${filter.toString()}`),
         token
-      );
-      await updateRequestsFromPayloadCollection(
-        principalRequests,
-        payloads,
-        updates,
-        now,
-        (request) => fetchJson<Record<string, unknown>>(
-          graphApiUrl(`/v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleRequests/${encodePathSegment(request.requestId)}`),
-          token
-        )
-      );
+      ));
+      await updateRequestsFromPayloadCollection(principalRequests, payloads, updates, now, principalRequests.length > 1 ? fetchOne : undefined);
     } catch (error) {
       for (const request of principalRequests) {
         updates.set(request.id, markTrackedRequestCheckFailure(request, error, now));
@@ -978,7 +972,24 @@ async function pollAzureTrackedRequests(
       updates.set(request.id, markTrackedRequestCheckFailure(request, error, now));
     }
   });
-  await reconcileRequestsWithActiveAssignments(trackable, updates, now, token, () => getActiveAzureRoles(token));
+  const byScope = new Map<string, { scope: string; requests: TrackedPimRequest[] }>();
+  for (const request of trackable) {
+    if (!needsActiveAssignmentReconciliation(updates.get(request.id) || request, now)) continue;
+    try {
+      const scope = getSafeTrackedAzureScope(request.azureScope);
+      const group = byScope.get(scope.toLowerCase()) ?? { scope, requests: [] };
+      group.requests.push(request);
+      byScope.set(scope.toLowerCase(), group);
+    } catch {
+      // The failed request read above already records the invalid scope.
+    }
+  }
+  await mapWithConcurrency([...byScope.values()], REQUEST_TRACKING_AZURE_CONCURRENCY, async ({ scope, requests }) => {
+    await reconcileRequestsWithActiveAssignments(requests, updates, now, token, async () => {
+      const result = await getActiveAzureRolesForScopes(token, [{ scope, displayName: scope }], undefined, false);
+      return returnOrThrowPartialAzureData(result, [], "active Azure roles");
+    });
+  });
 }
 
 async function reconcileRequestsWithActiveAssignments(
@@ -1098,7 +1109,18 @@ async function refreshApprovalStatus(item: ActivationItem, requestId: string): P
     }
   }
 
-  if (activeItem || isEndedActivationRequestStatus(result.status)) await saveApprovalOverlay(approvalItem, activeItem, startedAt);
+  const pending = usablePayload && item.type !== "azureRole"
+    ? getPendingActivationRequest(usablePayload, now) : undefined;
+  const scheduled = result.status === "scheduled" || pending?.status === "scheduled";
+  let pendingItem: ActivationItem | undefined;
+  if (!activeItem && scheduled && result.activeFrom) {
+    pendingItem = { ...approvalItem, status: "scheduled", activeFrom: result.activeFrom, activeUntil: result.activeUntil };
+  } else if (item.status === "scheduled" && result.status === "pendingApproval") {
+    pendingItem = { ...approvalItem, status: "pendingApproval", activeFrom: undefined, activeUntil: undefined };
+  }
+  if (activeItem || pendingItem || isEndedActivationRequestStatus(result.status)) {
+    await saveApprovalOverlay(approvalItem, activeItem || pendingItem, startedAt);
+  }
   if (tracked) {
     const persisted = await mutateTrackedRequests((current) => ({
       version: 1,
@@ -1110,7 +1132,7 @@ async function refreshApprovalStatus(item: ActivationItem, requestId: string): P
         notifyTrackedRequestChanges({ version: 1, requests: [tracked] }, { version: 1, requests: [final] }, settings, now)));
     }
   }
-  return { status: result.status, activeItem };
+  return { status: getEffectiveTrackedRequestStatus(result), activeItem, pendingItem };
 }
 
 function getApprovalRequestUrl(item: ActivationItem, requestId: string): string {
@@ -1128,7 +1150,7 @@ function discoverApprovalRequest(
   item: ActivationItem, requestId: string, payload: Record<string, unknown>, now: number
 ): TrackedPimRequest | undefined {
   if (item.type === "azureRole" || typeof payload.action !== "string"
-    || !isSelfActivateRequest({ action: payload.action })
+    || payload.action.trim().toLowerCase() !== "selfactivate" || payload.isValidationOnly
     || getResponseIdentifier(payload)?.toLowerCase() !== requestId.toLowerCase()
     || typeof payload.createdDateTime !== "string") return undefined;
   const requestItem = item.type === "directoryRole" ? normalizeDirectoryRole(payload as DirectoryRoleApi)
@@ -1238,7 +1260,8 @@ async function notifyTrackedRequestChanges(
     const lastStatusAttempt = request.notificationLastAttemptAt
       ? Date.parse(request.notificationLastAttemptAt)
       : Number.NaN;
-    const statusRetryReady = !Number.isFinite(lastStatusAttempt)
+    const statusRetryReady = request.notifiedStatus === previous?.status
+      || !Number.isFinite(lastStatusAttempt)
       || now >= lastStatusAttempt + EXPIRY_REMINDER_RETRY_DELAY_MS;
     if (
       previous
@@ -1566,7 +1589,6 @@ async function runBackgroundPreRefresh(): Promise<void> {
 }
 
 async function performBackgroundPreRefresh(): Promise<void> {
-  const refreshStartedAt = Date.now();
   const recoveryJourneyCreatedAt = await getPortalRecoveryJourneyCreatedAt(getPortalRecoveryApis());
   const settings = await loadSettings();
   if (!settings.preferences.backgroundPreRefreshEnabled) {
@@ -1603,30 +1625,11 @@ async function performBackgroundPreRefresh(): Promise<void> {
     return;
   }
 
-  const snapshot = await getActivationSnapshot(targets);
-  const fetchedAt = Date.now();
-  const snapshotTokenStatus = snapshot.tokenStatus || tokenStatus;
-  const targetCacheKeys = buildTargetCacheKeys(snapshotTokenStatus, enabledRoleFeatures);
-  let nextCache = updateCacheFromTargetResults(
-    dataCache,
-    "eligible",
-    targets,
-    snapshot.eligibleByTarget || splitActivationResultByTarget(snapshot.eligible, targets),
-    fetchedAt,
-    targetCacheKeys,
-    refreshStartedAt
-  );
-  nextCache = updateCacheFromTargetResults(
-    nextCache,
-    "active",
-    targets,
-    snapshot.activeByTarget || splitActivationResultByTarget(snapshot.active, targets),
-    fetchedAt,
-    targetCacheKeys,
-    refreshStartedAt
-  );
-
-  await saveDataCache(nextCache);
+  const snapshot = await getActivationSnapshot(targets, "core", "stale");
+  await Promise.allSettled(targets.map((target) => {
+    const revision = snapshot.refreshed?.[target];
+    return revision && policyReads.get(policyReadKey(target, buildTargetCacheKey(snapshot.tokenStatus, target), revision.startedAt));
+  }));
   const referenceData = learnReferenceDataFromItems(await loadReferenceData(), [...snapshot.eligible.items, ...snapshot.active.items]);
   await saveReferenceData(referenceData);
   if (recoveryJourneyCreatedAt !== undefined) {
@@ -1725,9 +1728,11 @@ async function handleMessage(message: ReturnType<typeof validateQuickPimMessage>
     case "getActiveItems":
       return getActiveItems(message.targets);
     case "getActivationSnapshot":
-      return message.detail === "core" ? getActivationCoreSnapshot(message.targets) : getActivationSnapshot(message.targets);
+      return getActivationSnapshot(message.targets, message.detail, message.refresh);
     case "enrichActivationPolicies":
-      return enrichActivationPolicies(message.items);
+      return message.refreshStartedAt
+        ? readRefreshedPolicies(message.items, message.refreshStartedAt)
+        : enrichActivationPolicies(message.items);
     case "refreshTrackedRequests":
       return runTrackedRequestMaintenance(message.requestIds, true);
     case "refreshApprovalStatus": {
@@ -1867,7 +1872,10 @@ async function resetAllExtensionData(): Promise<void> {
       loadRequestOperations,
       hasInFlightTasks: () => Boolean(
         bestEffortTasks.size
+        || sourceReads.size
+        || policyReads.size
         || requestOperationTasks.size
+        || requestRecoveryChecks.size
         || requestExtensionTasks.size
         || deactivationRetryTask
         || portalTokenRefreshInFlight
@@ -1926,14 +1934,42 @@ async function loadRequestOperationsForPopup(): Promise<RequestOperationRecord[]
   return loadRequestOperations();
 }
 
-async function reconcileOrphanedRequestOperation(operation: RequestOperationRecord): Promise<void> {
+// Startup, credential capture and popup reads can all observe the same orphan.
+// Coalesce overlapping checks but always recheck after a credential change.
+// A stale pre-send snapshot must never displace a live task or replay its write.
+async function reconcileOrphanedRequestOperation({ id }: RequestOperationRecord): Promise<void> {
+  if (requestOperationTasks.has(id)) return;
+  const pending = requestRecoveryChecks.get(id);
+  if (pending) {
+    pending.repeat = true;
+    return pending.task;
+  }
+  const check = { repeat: false, task: Promise.resolve() };
+  requestRecoveryChecks.set(id, check);
+  check.task = (async () => {
+    try {
+      do {
+        check.repeat = false;
+        const current = (await loadRequestOperations()).find((record) => record.id === id);
+        if (!current || (current.state !== "running" && current.state !== "uncertain") || requestOperationTasks.has(id)) return;
+        await recoverSavedRequestOperation(current);
+      } while (check.repeat && !requestOperationTasks.has(id));
+    } finally {
+      requestRecoveryChecks.delete(id);
+    }
+  })();
+  return check.task;
+}
+
+async function recoverSavedRequestOperation(operation: RequestOperationRecord): Promise<void> {
   const resumable = operation.resumePayload && (operation.state === "running" || operation.state === "uncertain")
     && Date.now() - operation.startedAt < 15 * 60_000
     && operation.items?.some((item) => item.state === "prepared");
-  if (resumable && !requestOperationTasks.has(operation.id)) {
+  if (resumable) {
     const payload = operation.resumePayload!;
+    const unsent = payload.items.filter((item) => operation.items?.some((entry) => entry.state === "prepared" && activationItemIdentitiesMatch(entry.itemId, item.id)));
     const tokens = await getStoredTokens();
-    const ready = payload.items.every((item) => {
+    const ready = unsent.every((item) => {
       try {
         const kind = item.type === "azureRole" ? "azureManagement" : "graph";
         const token = getTokenForActivation(tokens, item, kind);
@@ -1950,7 +1986,6 @@ async function reconcileOrphanedRequestOperation(operation: RequestOperationReco
     }
     if (operation.waitingForAccess) await setRequestOperationAccessWait(operation.id, false);
     if (requestOperationTasks.has(operation.id)) return;
-    const unsent = payload.items.filter((item) => operation.items?.some((entry) => entry.state === "prepared" && activationItemIdentitiesMatch(entry.itemId, item.id)));
     // Register synchronously before awaiting source metadata; concurrent readers
     // must not reconcile a resuming operation as an abandoned write.
     const task = runWithServiceWorkerKeepAlive(async () => {
@@ -1961,7 +1996,7 @@ async function reconcileOrphanedRequestOperation(operation: RequestOperationReco
         await verifyLiveTrackedExtensionSource(source, unsent[0]);
       }
       const response = operation.action === "activate"
-        ? await activateItems(unsent, payload.durationHours!, payload.justification || "", payload.ticketInfo || {}, payload.bundleName, { operationId: operation.id, startDateTime: operation.scheduledStartAt, continuationOfRequestId: operation.sourceRequestId })
+        ? await activateItems(unsent, payload.durationHours!, payload.justification || "", payload.ticketInfo || {}, payload.bundleName, { operationId: operation.id, startDateTime: operation.scheduledStartAt, continuationOfRequestId: operation.sourceRequestId, revalidatePolicy: true })
         : await deactivateItems(unsent, payload.justification || "", payload.ticketInfo || {}, { operationId: operation.id });
       const previous = (operation.items || []).filter((item) => item.state !== "prepared").map((item): ActivationResult => item.result || {
         itemId: item.itemId, itemName: item.itemName, success: Boolean(item.requestId),
@@ -3098,40 +3133,14 @@ async function performPortalRecoveryVerification(): Promise<void> {
     enabledTargets.has(target) && hasRequiredPortalToken(target, scannedTokens)
   );
   if (verificationTargets.length) {
-    const refreshStartedAt = Date.now();
-    const [dataCache, referenceData, snapshot] = await Promise.all([
-      loadDataCache(),
+    const [referenceData, snapshot] = await Promise.all([
       loadReferenceData(),
-      getActivationCoreSnapshot(verificationTargets)
+      getActivationSnapshot(verificationTargets, "core", "all")
     ]);
-    const fetchedAt = Date.now();
-    const snapshotTokenStatus = snapshot.tokenStatus || scannedTokens;
-    const cacheKeys = buildTargetCacheKeys(snapshotTokenStatus, verificationTargets);
-    let nextCache = updateCacheFromTargetResults(
-      dataCache,
-      "eligible",
-      verificationTargets,
-      snapshot.eligibleByTarget || splitActivationResultByTarget(snapshot.eligible, verificationTargets),
-      fetchedAt,
-      cacheKeys,
-      refreshStartedAt
-    );
-    nextCache = updateCacheFromTargetResults(
-      nextCache,
-      "active",
-      verificationTargets,
-      snapshot.activeByTarget || splitActivationResultByTarget(snapshot.active, verificationTargets),
-      fetchedAt,
-      cacheKeys,
-      refreshStartedAt
-    );
-    await Promise.all([
-      saveDataCache(nextCache),
-      saveReferenceData(learnReferenceDataFromItems(
-        referenceData,
-        [...snapshot.eligible.items, ...snapshot.active.items]
-      ))
-    ]);
+    await saveReferenceData(learnReferenceDataFromItems(
+      referenceData,
+      [...snapshot.eligible.items, ...snapshot.active.items]
+    ));
     await closeVerifiedRecoveryTabs(
       await getTokenStatus(),
       await loadDataCache(),
@@ -3614,118 +3623,167 @@ interface TargetSnapshotResult {
   active: ActivationDataResult;
 }
 
-async function getActivationSnapshot(targets: AccessSetupTarget[] = ["directoryRole", "azureRole", "pimGroup"]): Promise<ActivationSnapshot> {
-  const tokens = await getStoredTokens();
-  const fetchers: Record<AccessSetupTarget, (signal: AbortSignal) => Promise<TargetSnapshotResult>> = {
-    directoryRole: (signal) =>
-      fetchSnapshotGroup(
-        "directoryRole",
-        "graph",
-        getGraphTokenForTarget(tokens, "directoryRole"),
-        getDirectoryRoleSnapshot,
-        getDirectoryRoles,
-        getActiveDirectoryRoles,
-        signal
-      ),
-    azureRole: (signal) =>
-      fetchSnapshotGroup(
-        "azureRole",
-        "azureManagement",
-        tokens.azureManagementToken,
-        getAzureRoleSnapshot,
-        getAzureRoles,
-        getActiveAzureRoles,
-        signal
-      ),
-    pimGroup: (signal) =>
-      fetchSnapshotGroup(
-        "pimGroup",
-        "graph",
-        getGraphTokenForTarget(tokens, "pimGroup"),
-        getPimGroupSnapshot,
-        getPimGroups,
-        getActivePimGroups,
-        signal
-      )
-  };
-  const results = await Promise.all(targets.map(async (target) => {
-    try {
-      return await withAbortableTimeout(
-        (signal) => fetchers[target](signal),
-        TARGET_SNAPSHOT_TIMEOUT_MS,
-        `${ENDPOINT_LABELS[target].eligible} refresh timed out. Cached data remains available.`
-      );
-    } catch (error) {
-      return makeFailedTargetSnapshot(target, error);
-    }
+type RefreshPlan = ReturnType<typeof getTargetRefreshPlan>;
+type SourceRefresh = TargetSnapshotResult & { revision: { startedAt: number; eligible: boolean; active: boolean } };
+
+// Keys contain the exact credential and source revision and live only for the
+// promise lifetime. A new token, permission set or invalidation gets a new read.
+const sourceReads = new Map<string, Promise<SourceRefresh>>();
+const policyReads = new Map<string, Promise<void>>();
+
+async function getActivationSnapshot(
+  targets: AccessSetupTarget[] = ["directoryRole", "azureRole", "pimGroup"],
+  detail: "core" | "full" = "full",
+  refresh?: "all" | "stale" | "status"
+): Promise<ActivationSnapshot> {
+  const [tokens, cache] = await Promise.all([getStoredTokens(), refresh ? loadDataCache() : undefined]);
+  const tokenStatus = buildTokenStatus(tokens);
+  const results = await Promise.all(targets.map((target) => {
+    const token = target === "azureRole" ? tokens.azureManagementToken : getGraphTokenForTarget(tokens, target);
+    const key = buildTargetCacheKey(tokenStatus, target);
+    const plan = getTargetRefreshPlan(cache || {}, target, key, Date.now(), detail === "full" || !refresh || refresh === "all");
+    if (refresh === "status") plan.active = true;
+    const id = JSON.stringify([target, token, key, detail, refresh, plan.eligible, plan.active,
+      cache?.eligibleByTarget?.[target]?.refreshStartedAt, cache?.activeByTarget?.[target]?.refreshStartedAt]);
+    const existing = sourceReads.get(id);
+    if (existing) return existing;
+    const reading = refreshSource(target, tokens, key, plan, detail, Boolean(refresh)).finally(() => sourceReads.delete(id));
+    sourceReads.set(id, reading);
+    return reading;
   }));
-  await reconcileDiscoveredActiveAssignments(results.flatMap((result) => result.active.items)).catch(() => undefined);
   return {
     eligible: combineSnapshotResults(results, "eligible"),
     active: combineSnapshotResults(results, "active"),
     eligibleByTarget: Object.fromEntries(results.map((result) => [result.target, result.eligible])),
     activeByTarget: Object.fromEntries(results.map((result) => [result.target, result.active])),
-    tokenStatus: buildTokenStatus(tokens)
+    ...(refresh ? { refreshed: Object.fromEntries(results.map((result) => [result.target, result.revision])) } : {}),
+    tokenStatus
   };
 }
 
-async function getActivationCoreSnapshot(targets: AccessSetupTarget[] = ["directoryRole", "azureRole", "pimGroup"]): Promise<ActivationSnapshot> {
-  const tokens = await getStoredTokens();
-  const fetchers: Record<AccessSetupTarget, (signal: AbortSignal) => Promise<TargetSnapshotResult>> = {
-    directoryRole: (signal) =>
-      fetchSnapshotGroup(
-        "directoryRole",
-        "graph",
-        getGraphTokenForTarget(tokens, "directoryRole"),
-        getDirectoryRoleCoreSnapshot,
-        getDirectoryRoles,
-        getActiveDirectoryRoles,
-        signal
-      ),
-    azureRole: (signal) =>
-      fetchSnapshotGroup(
-        "azureRole",
-        "azureManagement",
-        tokens.azureManagementToken,
-        getAzureRoleCoreSnapshot,
-        getAzureRoles,
-        getActiveAzureRoles,
-        signal
-      ),
-    pimGroup: (signal) =>
-      fetchSnapshotGroup(
-        "pimGroup",
-        "graph",
-        getGraphTokenForTarget(tokens, "pimGroup"),
-        getPimGroupCoreSnapshot,
-        getPimGroups,
-        getActivePimGroups,
-        signal
-      )
-  };
-  const results = await Promise.all(targets.map(async (target) => {
-    try {
-      return await withAbortableTimeout(
-        (signal) => fetchers[target](signal),
-        TARGET_SNAPSHOT_TIMEOUT_MS,
-        `${ENDPOINT_LABELS[target].eligible} refresh timed out. Cached data remains available.`
-      );
-    } catch (error) {
-      return makeFailedTargetSnapshot(target, error);
+async function refreshSource(
+  target: AccessSetupTarget,
+  tokens: StoredTokens,
+  cacheKey: string,
+  plan: RefreshPlan,
+  detail: "core" | "full",
+  persist: boolean
+): Promise<SourceRefresh> {
+  const startedAt = Date.now();
+  const revision = { startedAt, eligible: plan.eligible, active: plan.active };
+  const token = target === "azureRole" ? tokens.azureManagementToken : getGraphTokenForTarget(tokens, target);
+  let result: TargetSnapshotResult;
+  if (!plan.eligible && !plan.active) {
+    return { target, revision, eligible: plan.cachedEligible!, active: plan.cachedActive! };
+  }
+  try {
+    if (!token) throw new Error(target === "azureRole" ? "Azure Management token is missing." : "Graph token is missing.");
+    const fetcher = {
+      directoryRole: getDirectoryRoleSnapshot,
+      azureRole: getAzureRoleSnapshot,
+      pimGroup: getPimGroupSnapshot
+    }[target];
+    const data = await withAbortableTimeout(
+      (signal) => fetcher(token, signal, plan, detail === "full"),
+      TARGET_SNAPSHOT_TIMEOUT_MS,
+      `${ENDPOINT_LABELS[target].eligible} refresh timed out. Cached data remains available.`
+    );
+    result = {
+      target,
+      eligible: makeSnapshotData(target, attachTenantIdentity(data.eligibleItems, token), data.eligibleError, "eligible"),
+      active: makeSnapshotData(target, attachTenantIdentity(data.activeItems, token), data.activeError, "active")
+    };
+  } catch (error) {
+    result = makeFailedTargetSnapshot(target, error);
+  }
+  if (!plan.eligible) result.eligible = plan.cachedEligible!;
+  if (!plan.active) result.active = plan.cachedActive!;
+  else if (!plan.eligible || detail === "full") {
+    // A status-only row has no new policy. Its defaults must not override a
+    // validated approval, ticket or justification requirement for this identity.
+    const policies = new Map(result.eligible.items.map((item) => [getActivationItemIdentity(item), item]));
+    result.active.items = result.active.items.map((item) => {
+      const known = policies.get(getActivationItemIdentity(item));
+      if (!known || known.principalId !== item.principalId) return item;
+      return { ...item, activationPolicyState: known.activationPolicyState, activationRequirements: known.activationRequirements };
+    });
+  }
+  if (persist) {
+    // Don't recreate another user's cache if they switched or signed out during a read.
+    if (buildTargetCacheKey(await getTokenStatus(), target) !== cacheKey) {
+      throw new Error("Access changed during refresh. Refresh again with the current account.");
     }
-  }));
-  await reconcileDiscoveredActiveAssignments(results.flatMap((result) => result.active.items)).catch(() => undefined);
-  return {
-    eligible: combineSnapshotResults(results, "eligible"),
-    active: combineSnapshotResults(results, "active"),
-    eligibleByTarget: Object.fromEntries(results.map((result) => [result.target, result.eligible])),
-    activeByTarget: Object.fromEntries(results.map((result) => [result.target, result.active])),
-    tokenStatus: buildTokenStatus(tokens)
-  };
+    await saveTargetRefresh(target, cacheKey, startedAt, {
+      ...(plan.eligible ? { eligible: result.eligible } : {}),
+      ...(plan.active ? { active: result.active } : {})
+    }, plan.reusedNamesAt);
+    // Launch from the worker before returning the list. Closing the popup
+    // between those two phases must not strand every row in "pending".
+    if (detail === "core" && plan.eligible && !result.eligible.errors.length && !result.active.errors.length) {
+      const items = uniquePendingPolicies(result.eligible.items);
+      if (items.length) {
+        const id = policyReadKey(target, cacheKey, startedAt);
+        const reading = refreshPolicies(items, tokens, startedAt, cacheKey).finally(() => policyReads.delete(id));
+        policyReads.set(id, reading);
+        runBestEffort(reading);
+      }
+    }
+  }
+  if (plan.active) await reconcileDiscoveredActiveAssignments(result.active.items).catch(() => undefined);
+  return { ...result, revision };
 }
 
-async function enrichActivationPolicies(items: ActivationItem[]): Promise<ActivationItem[]> {
-  const tokens = await getStoredTokens();
+function uniquePendingPolicies(items: ActivationItem[]): ActivationItem[] {
+  return [...new Map(items.filter((item) => item.activationPolicyState === "pending")
+    .map((item) => [getActivationItemIdentity(item), item])).values()];
+}
+
+function policyReadKey(target: AccessSetupTarget, cacheKey: string, startedAt: number): string {
+  return JSON.stringify([target, cacheKey, startedAt]);
+}
+
+async function readRefreshedPolicies(items: ActivationItem[], startedAt: number): Promise<ActivationItem[]> {
+  const target = items[0].type;
+  if (items.some((item) => item.type !== target)) throw new Error("Refresh one source at a time.");
+  const cacheKey = buildTargetCacheKey(await getTokenStatus(), target);
+  await policyReads.get(policyReadKey(target, cacheKey, startedAt));
+  const entry = (await loadDataCache()).eligibleByTarget?.[target];
+  if (!entry || entry.cacheKey !== cacheKey || entry.refreshStartedAt !== startedAt) {
+    throw new Error("A newer refresh replaced this policy check.");
+  }
+  const byIdentity = new Map(entry.items.map((item) => [getActivationItemIdentity(item), item]));
+  return items.map((item) => {
+    const policy = byIdentity.get(getActivationItemIdentity(item));
+    if (!policy || policy.principalId !== item.principalId) throw new Error("Policy item does not match the current account.");
+    return policy;
+  });
+}
+
+async function refreshPolicies(
+  items: ActivationItem[], tokens: StoredTokens, startedAt: number, cacheKey: string
+): Promise<void> {
+  const target = items[0].type;
+  let enriched: ActivationItem[] = [];
+  let error = "";
+  try {
+    enriched = await enrichActivationPolicies(items, tokens);
+    const unresolved = enriched.filter((item) => item.activationPolicyState !== "ready").length;
+    if (unresolved) error = `Microsoft did not return activation policy details for ${unresolved} item${unresolved === 1 ? "" : "s"}.`;
+  } catch (cause) {
+    error = sanitizeErrorMessage(cause);
+  }
+  await saveRefreshedPolicies(target, cacheKey, startedAt, enriched, {
+    target,
+    operation: "policy",
+    endpointLabel: `${ENDPOINT_LABELS[target].eligible} activation policy`,
+    success: !error,
+    checkedAt: new Date().toISOString(),
+    ...(error ? { error, failureKind: classifyAccessFailure(error) } : {})
+  });
+}
+
+async function enrichActivationPolicies(items: ActivationItem[], knownTokens?: StoredTokens): Promise<ActivationItem[]> {
+  const tokens = knownTokens ?? await getStoredTokens();
   const targets = uniqueAccessTargets(items.map((item) => item.type));
   const enrichedGroups = await Promise.all(
     targets.map(async (target) => {
@@ -3746,9 +3804,7 @@ async function enrichActivationPolicies(items: ActivationItem[]): Promise<Activa
           const itemRequirements = getRoleDefinitionLookupKeys(item.roleDefinitionId)
             .map((key) => requirements[key])
             .find(Boolean);
-          return itemRequirements
-            ? markActivationPolicyReady(applyActivationRequirements(item, itemRequirements))
-            : markActivationPolicyPending(item);
+          return withKnownPolicy(item, itemRequirements);
         });
       }
       if (target === "pimGroup") {
@@ -3758,9 +3814,7 @@ async function enrichActivationPolicies(items: ActivationItem[]): Promise<Activa
           if (item.type !== "pimGroup") return markActivationPolicyReady(item);
           const groupPolicy = requirements[item.groupId];
           const itemRequirements = groupPolicy?.[item.accessId] || groupPolicy?.default;
-          return itemRequirements
-            ? markActivationPolicyReady(applyActivationRequirements(item, itemRequirements))
-            : markActivationPolicyPending(item);
+          return withKnownPolicy(item, itemRequirements);
         });
       }
       return applyAzureRolePolicyRequirements(targetItems, token);
@@ -3778,71 +3832,10 @@ function markActivationPolicyReady<T extends ActivationItem>(item: T): T {
   return { ...item, activationPolicyState: "ready" };
 }
 
-async function fetchSnapshotGroup(
-  target: AccessSetupTarget,
-  tokenKind: TokenKind,
-  token: string | undefined,
-  fetcher: (token: string, signal?: AbortSignal) => Promise<[ActivationItem[], ActivationItem[]] | ActivationSnapshotFetchResult>,
-  eligibleFallback: (token: string, signal?: AbortSignal) => Promise<ActivationItem[]>,
-  activeFallback: (token: string, signal?: AbortSignal) => Promise<ActivationItem[]>,
-  signal?: AbortSignal
-): Promise<TargetSnapshotResult> {
-  if (!token) {
-    const error = tokenKind === "graph" ? "Graph token is missing." : "Azure Management token is missing.";
-    return {
-      target,
-      eligible: makeSnapshotData(target, [], error, "eligible"),
-      active: makeSnapshotData(target, [], error, "active")
-    };
-  }
-
-  try {
-    const fetched = await fetcher(token, signal);
-    const [eligibleItems, activeItems, eligibleError, activeError] = Array.isArray(fetched)
-      ? [fetched[0], fetched[1], undefined, undefined]
-      : [fetched.eligibleItems, fetched.activeItems, fetched.eligibleError, fetched.activeError];
-    const [eligibleRetry, activeRetry] = await Promise.all([
-      eligibleError && !eligibleItems.length
-        ? fetchItemGroup(target, tokenKind, token, eligibleFallback, "eligible", signal)
-        : undefined,
-      activeError && !activeItems.length
-        ? fetchItemGroup(target, tokenKind, token, activeFallback, "active", signal)
-        : undefined
-    ]);
-    return {
-      target,
-      eligible: eligibleRetry
-        ? itemGroupToSnapshotData(eligibleRetry)
-        : makeSnapshotData(target, attachTenantIdentity(eligibleItems, token), eligibleError, "eligible"),
-      active: activeRetry
-        ? itemGroupToSnapshotData(activeRetry)
-        : makeSnapshotData(target, attachTenantIdentity(activeItems, token), activeError, "active")
-    };
-  } catch {
-    const [eligible, active] = await Promise.all([
-      fetchItemGroup(target, tokenKind, token, eligibleFallback, "eligible", signal),
-      fetchItemGroup(target, tokenKind, token, activeFallback, "active", signal)
-    ]);
-    return {
-      target,
-      eligible: itemGroupToSnapshotData(eligible),
-      active: itemGroupToSnapshotData(active)
-    };
-  }
-}
-
-function itemGroupToSnapshotData(result: { items: ActivationItem[]; error?: string; diagnostic: AccessDiagnostic }): ActivationDataResult {
-  const nameDiagnostic = buildNameLookupDiagnostic(
-    result.diagnostic.target,
-    result.items,
-    result.diagnostic.operation === "active" ? "active" : "eligible",
-    result.diagnostic.checkedAt
-  );
-  return {
-    items: result.items,
-    errors: result.error ? [result.error] : [],
-    diagnostics: [result.diagnostic, ...(nameDiagnostic ? [nameDiagnostic] : [])]
-  };
+function withKnownPolicy<T extends ActivationItem>(item: T, requirements?: Partial<ActivationRequirements>): T {
+  return requirements
+    ? markActivationPolicyReady(applyActivationRequirements(item, requirements))
+    : markActivationPolicyPending(item);
 }
 
 function makeSnapshotData(target: AccessSetupTarget, items: ActivationItem[], error?: string, operation: "eligible" | "active" = "eligible"): ActivationDataResult {
@@ -3957,7 +3950,7 @@ async function getDirectoryRoles(graphToken: string, signal?: AbortSignal): Prom
   return roles.map((role) => {
     const namedRole = withDirectoryRoleScopeName(withDirectoryRoleDefinitionName(role, definitions), scopeNames);
     const item = normalizeDirectoryRole(namedRole);
-    return applyActivationRequirements(
+    return withKnownPolicy(
       item,
       policyRequirements[item.roleDefinitionId.toLowerCase()] ||
         policyRequirements[(namedRole.roleDefinition?.id || "").toLowerCase()] ||
@@ -3966,20 +3959,20 @@ async function getDirectoryRoles(graphToken: string, signal?: AbortSignal): Prom
   });
 }
 
-async function getDirectoryRoleSnapshot(graphToken: string, signal?: AbortSignal): Promise<ActivationSnapshotFetchResult> {
+async function getDirectoryRoleSnapshot(graphToken: string, signal: AbortSignal, plan: RefreshPlan, includePolicies: boolean): Promise<ActivationSnapshotFetchResult> {
   assertFreshToken(graphToken, "graph");
   const [eligibleResult, instancesResult, requestsResult] = await Promise.allSettled([
-    fetchAllPages<DirectoryRoleApi>(
+    !plan.eligible ? [] : fetchAllPages<DirectoryRoleApi>(
       graphApiUrl(`/v1.0/roleManagement/directory/roleEligibilityScheduleInstances/filterByCurrentUser(on='principal')?${new URLSearchParams({ "$expand": "roleDefinition" }).toString()}`),
       graphToken,
       signal
     ),
-    fetchAllPages<DirectoryRoleApi>(
+    !plan.active ? [] : fetchAllPages<DirectoryRoleApi>(
       graphApiUrl("/v1.0/roleManagement/directory/roleAssignmentScheduleInstances/filterByCurrentUser(on='principal')?$expand=roleDefinition"),
       graphToken,
       signal
     ),
-    fetchAllPages<DirectoryRoleApi>(
+    !plan.active ? [] : fetchAllPages<DirectoryRoleApi>(
       graphApiUrl("/v1.0/roleManagement/directory/roleAssignmentScheduleRequests/filterByCurrentUser(on='principal')"),
       graphToken,
       signal
@@ -3990,64 +3983,35 @@ async function getDirectoryRoleSnapshot(graphToken: string, signal?: AbortSignal
   }
   const eligibleRoles = eligibleResult.status === "fulfilled" ? eligibleResult.value : [];
   const assignmentInstances = instancesResult.status === "fulfilled" ? instancesResult.value : [];
-  const assignmentRequests = requestsResult.status === "fulfilled" ? requestsResult.value : [];
-  const [definitions, scopeNames, policyRequirements] = await Promise.all([
-    getDirectoryRoleDefinitionsBestEffort(graphToken, signal),
-    getDirectoryScopeNamesBestEffort(graphToken, [...eligibleRoles, ...assignmentInstances, ...assignmentRequests], signal),
-    getDirectoryRolePolicyRequirementsBestEffort(graphToken, signal)
+  const assignmentRequests = requestsResult.status === "fulfilled"
+    ? requestsResult.value.filter((request) => getPendingActivationRequest(request)) : [];
+  const roles = [...eligibleRoles, ...assignmentInstances, ...assignmentRequests];
+  const knownDefinitions = new Map<string, DirectoryRoleDefinitionInfo>();
+  const knownScopes = new Map<string, string>();
+  for (const item of plan.knownNames) {
+    if (item.type !== "directoryRole") continue;
+    if (item.sourceName !== item.roleDefinitionId) {
+      knownDefinitions.set(item.roleDefinitionId.toLowerCase(), { displayName: item.sourceName, isPrivileged: item.isPrivileged });
+    }
+    if (item.directoryScopeId !== "/" && item.scopeLabel !== item.directoryScopeId) {
+      knownScopes.set(item.directoryScopeId, item.scopeLabel);
+    }
+  }
+  const [definitions, scopeNames, policies] = await Promise.all([
+    roles.some((role) => !knownDefinitions.has((role.roleDefinitionId || "").toLowerCase()))
+      ? getDirectoryRoleDefinitionsBestEffort(graphToken, signal)
+      : {},
+    getDirectoryScopeNamesBestEffort(graphToken, roles.filter((role) => !knownScopes.has(role.directoryScopeId || "/")), signal),
+    includePolicies && eligibleRoles.length ? getDirectoryRolePolicyRequirementsBestEffort(graphToken, signal) : undefined
   ]);
+  Object.assign(definitions, Object.fromEntries(knownDefinitions));
+  Object.assign(scopeNames, Object.fromEntries(knownScopes));
   const eligible = eligibleRoles.map((role) => {
     const namedRole = withDirectoryRoleScopeName(withDirectoryRoleDefinitionName(role, definitions), scopeNames);
     const item = normalizeDirectoryRole(namedRole);
-    return applyActivationRequirements(
-      item,
-      policyRequirements[item.roleDefinitionId.toLowerCase()] ||
-        policyRequirements[(namedRole.roleDefinition?.id || "").toLowerCase()] ||
-        policyRequirements[(namedRole.roleDefinition?.templateId || "").toLowerCase()]
-    );
-  });
-  const active = getDirectoryRoleActiveInstanceItems(assignmentInstances, definitions, scopeNames, policyRequirements);
-  const pending = getDirectoryRolePendingRequestItems(assignmentRequests, definitions, scopeNames, policyRequirements);
-  return {
-    eligibleItems: eligible,
-    activeItems: [...pending, ...active],
-    ...(eligibleResult.status === "rejected" ? { eligibleError: sanitizeErrorMessage(eligibleResult.reason) } : {}),
-    ...(instancesResult.status === "rejected" ? { activeError: sanitizeErrorMessage(instancesResult.reason) } : {})
-  };
-}
-
-async function getDirectoryRoleCoreSnapshot(graphToken: string, signal?: AbortSignal): Promise<ActivationSnapshotFetchResult> {
-  assertFreshToken(graphToken, "graph");
-  const [eligibleResult, instancesResult, requestsResult] = await Promise.allSettled([
-    fetchAllPages<DirectoryRoleApi>(
-      graphApiUrl(`/v1.0/roleManagement/directory/roleEligibilityScheduleInstances/filterByCurrentUser(on='principal')?${new URLSearchParams({ "$expand": "roleDefinition" }).toString()}`),
-      graphToken,
-      signal
-    ),
-    fetchAllPages<DirectoryRoleApi>(
-      graphApiUrl("/v1.0/roleManagement/directory/roleAssignmentScheduleInstances/filterByCurrentUser(on='principal')?$expand=roleDefinition"),
-      graphToken,
-      signal
-    ),
-    fetchAllPages<DirectoryRoleApi>(
-      graphApiUrl("/v1.0/roleManagement/directory/roleAssignmentScheduleRequests/filterByCurrentUser(on='principal')"),
-      graphToken,
-      signal
-    )
-  ]);
-  if (eligibleResult.status === "rejected" && instancesResult.status === "rejected" && requestsResult.status === "rejected") {
-    throw eligibleResult.reason;
-  }
-  const eligibleRoles = eligibleResult.status === "fulfilled" ? eligibleResult.value : [];
-  const assignmentInstances = instancesResult.status === "fulfilled" ? instancesResult.value : [];
-  const assignmentRequests = requestsResult.status === "fulfilled" ? requestsResult.value : [];
-  const [definitions, scopeNames] = await Promise.all([
-    getDirectoryRoleDefinitionsBestEffort(graphToken, signal),
-    getDirectoryScopeNamesBestEffort(graphToken, [...eligibleRoles, ...assignmentInstances, ...assignmentRequests], signal)
-  ]);
-  const eligible = eligibleRoles.map((role) => {
-    const namedRole = withDirectoryRoleScopeName(withDirectoryRoleDefinitionName(role, definitions), scopeNames);
-    return markActivationPolicyPending(normalizeDirectoryRole(namedRole));
+    return withKnownPolicy(item, policies?.[item.roleDefinitionId.toLowerCase()]
+      || policies?.[(namedRole.roleDefinition?.id || "").toLowerCase()]
+      || policies?.[(namedRole.roleDefinition?.templateId || "").toLowerCase()]);
   });
   const active = getDirectoryRoleActiveInstanceItems(assignmentInstances, definitions, scopeNames).map(markActivationPolicyPending);
   const pending = getDirectoryRolePendingRequestItems(assignmentRequests, definitions, scopeNames).map(markActivationPolicyPending);
@@ -4055,7 +4019,8 @@ async function getDirectoryRoleCoreSnapshot(graphToken: string, signal?: AbortSi
     eligibleItems: eligible,
     activeItems: [...pending, ...active],
     ...(eligibleResult.status === "rejected" ? { eligibleError: sanitizeErrorMessage(eligibleResult.reason) } : {}),
-    ...(instancesResult.status === "rejected" ? { activeError: sanitizeErrorMessage(instancesResult.reason) } : {})
+    activeError: instancesResult.status === "rejected" ? sanitizeErrorMessage(instancesResult.reason)
+      : requestsResult.status === "rejected" ? sanitizeErrorMessage(requestsResult.reason) : undefined
   };
 }
 
@@ -4072,10 +4037,12 @@ function getDirectoryRoleActiveInstanceItems(
       activeUntil: getActiveUntilFromScheduleInfo({ expiration: { endDateTime: role.endDateTime } })
     }))
     .filter(({ activeUntil }) => !activeUntil || Date.parse(activeUntil) > now)
-    .map(({ role, activeUntil }) => {
+    .flatMap<ActivationItem>(({ role, activeUntil }) => {
       const namedRole = withDirectoryRoleScopeName(withDirectoryRoleDefinitionName(role, definitions), scopeNames);
       const item = normalizeDirectoryRole(namedRole);
       const activeAssignmentType = normalizeActiveAssignmentType(role.assignmentType);
+      const status = getAssignmentStatus(role.startDateTime, activeAssignmentType, now);
+      if (!status) return [];
       const isSelfActivated = activeAssignmentType === "activated";
       return {
         ...applyActivationRequirements(
@@ -4084,7 +4051,7 @@ function getDirectoryRoleActiveInstanceItems(
             policyRequirements[(namedRole.roleDefinition?.id || "").toLowerCase()] ||
             policyRequirements[(namedRole.roleDefinition?.templateId || "").toLowerCase()]
         ),
-        status: "active" as const,
+        status,
         activeAssignmentType,
         ...(role.startDateTime ? { activeFrom: role.startDateTime } : {}),
         ...(activeUntil ? { activeUntil } : {}),
@@ -4100,40 +4067,22 @@ function getDirectoryRolePendingRequestItems(
   scopeNames: Record<string, string>,
   policyRequirements: Record<string, Partial<ActivationRequirements>> = {}
 ): ActivationItem[] {
-  return requests
-    .map((role) => {
-      const status = getScheduleRequestActivationStatus(role);
-      return { role, status };
-    })
-    .filter((request): request is { role: DirectoryRoleApi; status: "pendingApproval" } =>
-      request.status === "pendingApproval"
-    )
-    .map(({ role, status }) => {
-      const namedRole = withDirectoryRoleScopeName(withDirectoryRoleDefinitionName(role, definitions), scopeNames);
-      const item = normalizeDirectoryRole(namedRole);
-      return {
-        ...applyActivationRequirements(
-          item,
-          policyRequirements[item.roleDefinitionId.toLowerCase()] ||
-            policyRequirements[(namedRole.roleDefinition?.id || "").toLowerCase()] ||
-            policyRequirements[(namedRole.roleDefinition?.templateId || "").toLowerCase()]
-        ),
-        status,
-        ...(normalizeTrackedRequestStatus(role.status, "activate") === "pendingApproval"
-          ? { pendingApprovalRequestId: sanitizeResponseIdentifier(role.id || "") } : {})
-      };
-    });
-}
-
-function getScheduleRequestActivationStatus(request: { action?: string; status?: string }): Exclude<ActivationStatus, "eligible"> | undefined {
-  if (!isSelfActivateRequest(request)) {
-    return undefined;
-  }
-  return getActivationRequestItemStatus(request.status);
-}
-
-function isSelfActivateRequest(request: { action?: string }): boolean {
-  return request.action?.replace(/\s+/g, "").toLowerCase() === "selfactivate";
+  const now = Date.now();
+  return requests.flatMap((role) => {
+    const pending = getPendingActivationRequest(role, now);
+    if (!pending) return [];
+    const namedRole = withDirectoryRoleScopeName(withDirectoryRoleDefinitionName(role, definitions), scopeNames);
+    const item = normalizeDirectoryRole(namedRole);
+    return {
+      ...applyActivationRequirements(
+        item,
+        policyRequirements[item.roleDefinitionId.toLowerCase()] ||
+          policyRequirements[(namedRole.roleDefinition?.id || "").toLowerCase()] ||
+          policyRequirements[(namedRole.roleDefinition?.templateId || "").toLowerCase()]
+      ),
+      ...pending
+    };
+  });
 }
 
 interface DirectoryRoleDefinitionInfo {
@@ -4316,24 +4265,24 @@ async function getPimGroups(graphToken: string, signal?: AbortSignal): Promise<A
   return schedules.map((schedule) => {
     const item = normalizePimGroup(schedule, groupInfos[schedule.groupId || ""]);
     const groupPolicy = policyRequirements[item.groupId];
-    return applyActivationRequirements(item, groupPolicy?.[item.accessId] || groupPolicy?.default);
+    return withKnownPolicy(item, groupPolicy?.[item.accessId] || groupPolicy?.default);
   });
 }
 
-async function getPimGroupSnapshot(graphToken: string, signal?: AbortSignal): Promise<ActivationSnapshotFetchResult> {
+async function getPimGroupSnapshot(graphToken: string, signal: AbortSignal, plan: RefreshPlan, includePolicies: boolean): Promise<ActivationSnapshotFetchResult> {
   assertFreshToken(graphToken, "graph");
   const [eligibleResult, instancesResult, requestsResult] = await Promise.allSettled([
-    fetchAllPages<PimGroupApi>(
+    !plan.eligible ? [] : fetchAllPages<PimGroupApi>(
       graphApiUrl("/v1.0/identityGovernance/privilegedAccess/group/eligibilityScheduleInstances/filterByCurrentUser(on='principal')"),
       graphToken,
       signal
     ),
-    fetchAllPages<PimGroupApi>(
+    !plan.active ? [] : fetchAllPages<PimGroupApi>(
       graphApiUrl("/v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleInstances/filterByCurrentUser(on='principal')"),
       graphToken,
       signal
     ),
-    fetchAllPages<PimGroupApi>(
+    !plan.active ? [] : fetchAllPages<PimGroupApi>(
       graphApiUrl("/v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleRequests/filterByCurrentUser(on='principal')"),
       graphToken,
       signal
@@ -4344,7 +4293,8 @@ async function getPimGroupSnapshot(graphToken: string, signal?: AbortSignal): Pr
   }
   const eligibleSchedules = eligibleResult.status === "fulfilled" ? eligibleResult.value : [];
   const activeSchedules = instancesResult.status === "fulfilled" ? instancesResult.value : [];
-  const assignmentRequests = requestsResult.status === "fulfilled" ? requestsResult.value : [];
+  const assignmentRequests = requestsResult.status === "fulfilled"
+    ? requestsResult.value.filter((request) => getPendingActivationRequest(request)) : [];
   const groupIds = [
     ...new Set(
       [...eligibleSchedules, ...activeSchedules, ...assignmentRequests]
@@ -4352,72 +4302,34 @@ async function getPimGroupSnapshot(graphToken: string, signal?: AbortSignal): Pr
         .filter(Boolean) as string[]
     )
   ];
-  const [groupInfos, policyRequirements] = await Promise.all([
-    getGroupInfos(graphToken, groupIds, signal),
-    getPimGroupPolicyRequirementsBestEffort(
+  const known = new Map<string, GroupInfo>();
+  for (const item of plan.knownNames) {
+    if (item.type === "pimGroup" && item.sourceName !== item.groupId) {
+      known.set(item.groupId, { id: item.groupId, displayName: item.sourceName });
+    }
+  }
+  const [newNames, policies] = await Promise.all([
+    getGroupInfos(graphToken, groupIds.filter((id) => !known.has(id)), signal),
+    includePolicies ? getPimGroupPolicyRequirementsBestEffort(
       graphToken,
-      groupIds,
+      [...new Set(eligibleSchedules.map((item) => item.groupId).filter((id): id is string => Boolean(id)))],
       signal
-    )
+    ) : undefined
   ]);
+  const groupInfos = { ...Object.fromEntries(known), ...newNames };
   const eligible = eligibleSchedules.map((schedule) => {
     const item = normalizePimGroup(schedule, groupInfos[schedule.groupId || ""]);
-    const groupPolicy = policyRequirements[item.groupId];
-    return applyActivationRequirements(item, groupPolicy?.[item.accessId] || groupPolicy?.default);
+    const policy = policies?.[item.groupId];
+    return withKnownPolicy(item, policy?.[item.accessId] || policy?.default);
   });
-  const active = getActivePimGroupInstanceItems(activeSchedules, groupInfos, policyRequirements);
-  const pending = getPimGroupPendingRequestItems(assignmentRequests, groupInfos, policyRequirements);
-  return {
-    eligibleItems: eligible,
-    activeItems: [...pending, ...active],
-    ...(eligibleResult.status === "rejected" ? { eligibleError: sanitizeErrorMessage(eligibleResult.reason) } : {}),
-    ...(instancesResult.status === "rejected" ? { activeError: sanitizeErrorMessage(instancesResult.reason) } : {})
-  };
-}
-
-async function getPimGroupCoreSnapshot(graphToken: string, signal?: AbortSignal): Promise<ActivationSnapshotFetchResult> {
-  assertFreshToken(graphToken, "graph");
-  const [eligibleResult, instancesResult, requestsResult] = await Promise.allSettled([
-    fetchAllPages<PimGroupApi>(
-      graphApiUrl("/v1.0/identityGovernance/privilegedAccess/group/eligibilityScheduleInstances/filterByCurrentUser(on='principal')"),
-      graphToken,
-      signal
-    ),
-    fetchAllPages<PimGroupApi>(
-      graphApiUrl("/v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleInstances/filterByCurrentUser(on='principal')"),
-      graphToken,
-      signal
-    ),
-    fetchAllPages<PimGroupApi>(
-      graphApiUrl("/v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleRequests/filterByCurrentUser(on='principal')"),
-      graphToken,
-      signal
-    )
-  ]);
-  if (eligibleResult.status === "rejected" && instancesResult.status === "rejected" && requestsResult.status === "rejected") {
-    throw eligibleResult.reason;
-  }
-  const eligibleSchedules = eligibleResult.status === "fulfilled" ? eligibleResult.value : [];
-  const activeSchedules = instancesResult.status === "fulfilled" ? instancesResult.value : [];
-  const assignmentRequests = requestsResult.status === "fulfilled" ? requestsResult.value : [];
-  const groupIds = [
-    ...new Set(
-      [...eligibleSchedules, ...activeSchedules, ...assignmentRequests]
-        .map((schedule) => schedule.groupId)
-        .filter(Boolean) as string[]
-    )
-  ];
-  const groupInfos = await getGroupInfos(graphToken, groupIds, signal);
-  const eligible = eligibleSchedules.map((schedule) =>
-    markActivationPolicyPending(normalizePimGroup(schedule, groupInfos[schedule.groupId || ""]))
-  );
   const active = getActivePimGroupInstanceItems(activeSchedules, groupInfos, {}).map(markActivationPolicyPending);
   const pending = getPimGroupPendingRequestItems(assignmentRequests, groupInfos, {}).map(markActivationPolicyPending);
   return {
     eligibleItems: eligible,
     activeItems: [...pending, ...active],
     ...(eligibleResult.status === "rejected" ? { eligibleError: sanitizeErrorMessage(eligibleResult.reason) } : {}),
-    ...(instancesResult.status === "rejected" ? { activeError: sanitizeErrorMessage(instancesResult.reason) } : {})
+    activeError: instancesResult.status === "rejected" ? sanitizeErrorMessage(instancesResult.reason)
+      : requestsResult.status === "rejected" ? sanitizeErrorMessage(requestsResult.reason) : undefined
   };
 }
 
@@ -4434,17 +4346,20 @@ function getActivePimGroupInstanceItems(
         || getActiveUntilFromScheduleInfo(schedule.scheduleInfo)
     }))
     .filter(({ activeUntil }) => !activeUntil || Date.parse(activeUntil) > now)
-    .map(({ schedule, activeUntil }) => {
+    .flatMap<ActivationItem>(({ schedule, activeUntil }) => {
       const normalized = normalizePimGroup(schedule, groupInfos[schedule.groupId || ""]);
       const groupPolicy = policyRequirements[normalized.groupId];
       const item = applyActivationRequirements(normalized, groupPolicy?.[normalized.accessId] || groupPolicy?.default);
       const activeAssignmentType = normalizeActiveAssignmentType(schedule.assignmentType);
+      const activeFrom = schedule.startDateTime || schedule.scheduleInfo?.startDateTime;
+      const status = getAssignmentStatus(activeFrom, activeAssignmentType, now);
+      if (!status) return [];
       const isSelfActivated = activeAssignmentType === "activated";
       return {
         ...item,
-        status: "active" as const,
+        status,
         activeAssignmentType,
-        ...((schedule.startDateTime || schedule.scheduleInfo?.startDateTime) ? { activeFrom: schedule.startDateTime || schedule.scheduleInfo?.startDateTime } : {}),
+        ...(activeFrom ? { activeFrom } : {}),
         assignmentScheduleId: isSelfActivated ? schedule.assignmentScheduleId : undefined,
         assignmentScheduleInstanceId: isSelfActivated ? schedule.id : undefined,
         ...(activeUntil ? { activeUntil } : {})
@@ -4457,18 +4372,17 @@ function getPimGroupPendingRequestItems(
   groupInfos: Record<string, GroupInfo>,
   policyRequirements: Record<string, Record<string, Partial<ActivationRequirements>>>
 ): ActivationItem[] {
-  return requests
-    .filter((request) => getScheduleRequestActivationStatus(request) === "pendingApproval")
-    .map((request) => {
-      const item = normalizePimGroup(request, groupInfos[request.groupId || ""]);
-      const groupPolicy = policyRequirements[item.groupId];
-      return {
-        ...applyActivationRequirements(item, groupPolicy?.[item.accessId] || groupPolicy?.default),
-        status: "pendingApproval" as const,
-        ...(normalizeTrackedRequestStatus(request.status, "activate") === "pendingApproval"
-          ? { pendingApprovalRequestId: sanitizeResponseIdentifier(request.id || "") } : {})
-      };
-    });
+  const now = Date.now();
+  return requests.flatMap((request) => {
+    const pending = getPendingActivationRequest(request, now);
+    if (!pending) return [];
+    const item = normalizePimGroup(request, groupInfos[request.groupId || ""]);
+    const groupPolicy = policyRequirements[item.groupId];
+    return {
+      ...applyActivationRequirements(item, groupPolicy?.[item.accessId] || groupPolicy?.default),
+      ...pending
+    };
+  });
 }
 
 async function getPimGroupPolicyRequirementsBestEffort(
@@ -4482,7 +4396,7 @@ async function getPimGroupPolicyRequirementsBestEffort(
     async (groupId) => {
       try {
         const query = new URLSearchParams({
-          "$filter": `scopeId eq '${groupId}' and scopeType eq 'Group'`,
+          "$filter": `scopeId eq '${escapeODataString(groupId)}' and scopeType eq 'Group'`,
           "$expand": "policy($expand=rules)"
         });
         const assignments = await fetchAllPages<RoleManagementPolicyAssignmentApi>(
@@ -4526,7 +4440,11 @@ function getPimGroupPolicyAccessId(assignment: RoleManagementPolicyAssignmentApi
 }
 
 async function getGroupInfos(graphToken: string, groupIds: string[], signal?: AbortSignal): Promise<Record<string, GroupInfo>> {
-  const uniqueIds = [...new Set(groupIds.filter(Boolean))];
+  const groupUrl = (id: string) => `/groups/${encodePathSegment(id)}?$select=id,displayName,description,mail`;
+  const scope = (id: string) => ({ token: graphToken, url: graphApiUrl(`/v1.0${groupUrl(id)}`) });
+  const ids = [...new Set(groupIds.filter(Boolean))];
+  const delayed = await mapWithConcurrency(ids, GRAPH_BATCH_REQUEST_LIMIT, (id) => readBackoffMs(scope(id)));
+  const uniqueIds = ids.filter((_, index) => !delayed[index]);
   const entries = await mapWithConcurrency(
     chunkItems(uniqueIds, GRAPH_BATCH_REQUEST_LIMIT),
     3,
@@ -4537,7 +4455,7 @@ async function getGroupInfos(graphToken: string, groupIds: string[], signal?: Ab
           batchIds.map((groupId, index) => ({
             id: String(index),
             method: "GET",
-            url: `/groups/${encodePathSegment(groupId)}?$select=id,displayName,description,mail`
+            url: groupUrl(groupId)
           })),
           graphToken,
           signal
@@ -4548,13 +4466,19 @@ async function getGroupInfos(graphToken: string, groupIds: string[], signal?: Ab
           const group = item?.status && item.status >= 200 && item.status < 300 ? item.body : undefined;
           if (group?.id) return [groupId, group] as const;
           if (item?.status === 429 || (item?.status !== undefined && item.status >= 500)) {
-            await delay(getGraphBatchRetryDelayMs(item.headers));
+            const retryAfter = Object.entries(item.headers || {}).find(([key]) => key.toLowerCase() === "retry-after")?.[1];
             try {
-              const retried = await retryTransientMicrosoftRead(() => fetchJson<GroupInfo>(
-                graphApiUrl(`/v1.0/groups/${encodePathSegment(groupId)}?$select=id,displayName,description,mail`),
-                graphToken,
+              const error = new MicrosoftApiError("Group metadata temporarily unavailable.", item.status, undefined, retryAfter);
+              await rememberReadBackoff(error, scope(groupId));
+              const retried = await retryFailedRead(
+                error,
+                () => fetchJsonOnce<GroupInfo>(
+                  scope(groupId).url,
+                  graphToken,
+                  signal
+                ),
                 signal
-              ));
+              );
               if (retried.id) return [groupId, retried] as const;
             } catch {
               // Keep the stable local ID fallback below.
@@ -4570,14 +4494,6 @@ async function getGroupInfos(graphToken: string, groupIds: string[], signal?: Ab
   return Object.fromEntries(entries.flat());
 }
 
-function getGraphBatchRetryDelayMs(headers: Record<string, string> | undefined): number {
-  const raw = Object.entries(headers || {}).find(([key]) => key.toLowerCase() === "retry-after")?.[1];
-  const seconds = Number(raw);
-  return Number.isFinite(seconds) && seconds >= 0
-    ? Math.min(5_000, Math.max(TRANSIENT_READ_RETRY_DELAY_MS, seconds * 1_000))
-    : TRANSIENT_READ_RETRY_DELAY_MS;
-}
-
 async function getAzureRoles(azureManagementToken: string, signal?: AbortSignal): Promise<ActivationItem[]> {
   assertFreshToken(azureManagementToken, "azureManagement");
   const scopeResult = await getAzureRoleScopes(azureManagementToken, signal);
@@ -4585,12 +4501,12 @@ async function getAzureRoles(azureManagementToken: string, signal?: AbortSignal)
   return returnOrThrowPartialAzureData(result, scopeResult.warnings, "eligible Azure roles");
 }
 
-async function getAzureRoleSnapshot(azureManagementToken: string, signal?: AbortSignal): Promise<ActivationSnapshotFetchResult> {
+async function getAzureRoleSnapshot(azureManagementToken: string, signal: AbortSignal, plan: RefreshPlan, includePolicies: boolean): Promise<ActivationSnapshotFetchResult> {
   assertFreshToken(azureManagementToken, "azureManagement");
   const scopeResult = await getAzureRoleScopes(azureManagementToken, signal);
   const [eligibleResult, activeResult] = await Promise.allSettled([
-    getAzureRolesForScopes(azureManagementToken, scopeResult.scopes, true, signal),
-    getActiveAzureRolesForScopes(azureManagementToken, scopeResult.scopes, signal)
+    !plan.eligible ? { items: [], warnings: [] } : getAzureRolesForScopes(azureManagementToken, scopeResult.scopes, includePolicies, signal),
+    !plan.active ? { items: [], warnings: [] } : getActiveAzureRolesForScopes(azureManagementToken, scopeResult.scopes, signal)
   ]);
   if (eligibleResult.status === "rejected" && activeResult.status === "rejected") {
     throw eligibleResult.reason;
@@ -4598,31 +4514,7 @@ async function getAzureRoleSnapshot(azureManagementToken: string, signal?: Abort
   const eligible = eligibleResult.status === "fulfilled" ? eligibleResult.value : { items: [], warnings: [] };
   const active = activeResult.status === "fulfilled" ? activeResult.value : { items: [], warnings: [] };
   return {
-    eligibleItems: eligible.items,
-    activeItems: active.items,
-    eligibleError: eligibleResult.status === "rejected"
-      ? sanitizeErrorMessage(eligibleResult.reason)
-      : formatAzurePartialWarning([...scopeResult.warnings, ...eligible.warnings], "eligible Azure roles"),
-    activeError: activeResult.status === "rejected"
-      ? sanitizeErrorMessage(activeResult.reason)
-      : formatAzurePartialWarning([...scopeResult.warnings, ...active.warnings], "active Azure roles")
-  };
-}
-
-async function getAzureRoleCoreSnapshot(azureManagementToken: string, signal?: AbortSignal): Promise<ActivationSnapshotFetchResult> {
-  assertFreshToken(azureManagementToken, "azureManagement");
-  const scopeResult = await getAzureRoleScopes(azureManagementToken, signal);
-  const [eligibleResult, activeResult] = await Promise.allSettled([
-    getAzureRolesForScopes(azureManagementToken, scopeResult.scopes, false, signal),
-    getActiveAzureRolesForScopes(azureManagementToken, scopeResult.scopes, signal)
-  ]);
-  if (eligibleResult.status === "rejected" && activeResult.status === "rejected") {
-    throw eligibleResult.reason;
-  }
-  const eligible = eligibleResult.status === "fulfilled" ? eligibleResult.value : { items: [], warnings: [] };
-  const active = activeResult.status === "fulfilled" ? activeResult.value : { items: [], warnings: [] };
-  return {
-    eligibleItems: eligible.items.map(markActivationPolicyPending),
+    eligibleItems: includePolicies ? eligible.items : eligible.items.map(markActivationPolicyPending),
     activeItems: active.items.map(markActivationPolicyPending),
     eligibleError: eligibleResult.status === "rejected"
       ? sanitizeErrorMessage(eligibleResult.reason)
@@ -4643,14 +4535,12 @@ async function getAzureRolesForScopes(
     scopes,
     4,
     async (scope) => {
-      const roles = await retryTransientMicrosoftRead(() =>
-        fetchAllPages<AzureRoleApi>(
-          azureManagementUrl(
-            `${scope.scope}/providers/Microsoft.Authorization/roleEligibilityScheduleInstances?api-version=2020-10-01&$filter=asTarget()`
-          ),
-          azureManagementToken,
-          signal
-        )
+      const roles = await fetchAllPages<AzureRoleApi>(
+        azureManagementUrl(
+          `${scope.scope}/providers/Microsoft.Authorization/roleEligibilityScheduleInstances?api-version=2020-10-01&$filter=asTarget()`
+        ),
+        azureManagementToken,
+        signal
       );
       return roles.map((role) => normalizeAzureRole(withAzureScopeContext(role, scope)));
     }
@@ -4695,9 +4585,7 @@ async function applyAzureRolePolicyRequirements(items: ActivationItem[], token: 
     const requirements = getRoleDefinitionLookupKeys(item.roleDefinitionId)
       .map((key) => scopeRequirements[key])
       .find(Boolean);
-    return requirements
-      ? markActivationPolicyReady(applyActivationRequirements(item, requirements))
-      : markActivationPolicyPending(item);
+    return withKnownPolicy(item, requirements);
   });
 }
 
@@ -4711,12 +4599,12 @@ async function getSubscriptions(token: string, signal?: AbortSignal): Promise<Ar
 
 async function getAzureRoleScopes(token: string, signal?: AbortSignal): Promise<AzureRoleScopeResult> {
   const [subscriptions, managementGroups] = await Promise.allSettled([
-    retryTransientMicrosoftRead(() => getSubscriptions(token, signal)),
-    retryTransientMicrosoftRead(() => fetchAllPages<AzureManagementGroupApi>(
+    getSubscriptions(token, signal),
+    fetchAllPages<AzureManagementGroupApi>(
       azureManagementUrl("/providers/Microsoft.Management/managementGroups?api-version=2020-05-01"),
       token,
       signal
-    ))
+    )
   ]);
   if (subscriptions.status === "rejected" && managementGroups.status === "rejected") {
     throw new Error(`Unable to enumerate Azure scopes. ${sanitizeErrorMessage(subscriptions.reason)}`.trim());
@@ -4762,15 +4650,18 @@ async function getActiveDirectoryRoles(graphToken: string, signal?: AbortSignal)
   ]);
   if (instancesResult.status === "rejected") throw instancesResult.reason;
   const instances = instancesResult.value;
-  const requests = requestsResult.status === "fulfilled" ? requestsResult.value : [];
+  const requests = requestsResult.status === "fulfilled"
+    ? requestsResult.value.filter((request) => getPendingActivationRequest(request)) : [];
   const [definitions, scopeNames] = await Promise.all([
     getDirectoryRoleDefinitionsBestEffort(graphToken, signal),
     getDirectoryScopeNamesBestEffort(graphToken, [...instances, ...requests], signal)
   ]);
-  return [
+  const items = [
     ...getDirectoryRolePendingRequestItems(requests, definitions, scopeNames),
     ...getDirectoryRoleActiveInstanceItems(instances, definitions, scopeNames)
   ];
+  if (requestsResult.status === "rejected") throw new PartialActivationDataError(sanitizeErrorMessage(requestsResult.reason), items);
+  return items;
 }
 
 function fetchDirectoryActiveInstances(graphToken: string, signal?: AbortSignal): Promise<DirectoryRoleApi[]> {
@@ -4799,14 +4690,12 @@ async function getActiveAzureRolesForScopes(
     scopes,
     4,
     async (scope) => {
-      const roles = await retryTransientMicrosoftRead(() =>
-        fetchAllPages<AzureRoleApi>(
-          azureManagementUrl(
-            `${scope.scope}/providers/Microsoft.Authorization/roleAssignmentScheduleInstances?api-version=2020-10-01&$filter=asTarget()`
-          ),
-          azureManagementToken,
-          signal
-        )
+      const roles = await fetchAllPages<AzureRoleApi>(
+        azureManagementUrl(
+          `${scope.scope}/providers/Microsoft.Authorization/roleAssignmentScheduleInstances?api-version=2020-10-01&$filter=asTarget()`
+        ),
+        azureManagementToken,
+        signal
       );
       return roles
         .map((role) => ({
@@ -4814,13 +4703,15 @@ async function getActiveAzureRolesForScopes(
           activeUntil: getActiveUntilFromScheduleInfo({ expiration: { endDateTime: role.properties?.endDateTime } })
         }))
         .filter(({ activeUntil }) => !activeUntil || Date.parse(activeUntil) > now)
-        .map(({ role, activeUntil }) => {
+        .flatMap<ActivationItem>(({ role, activeUntil }) => {
           const item = normalizeAzureRole(withAzureScopeContext(role, scope));
           const activeAssignmentType = normalizeActiveAssignmentType(role.properties?.assignmentType);
+          const status = getAssignmentStatus(role.properties?.startDateTime, activeAssignmentType, now);
+          if (!status) return [];
           const isSelfActivated = activeAssignmentType === "activated";
           return {
             ...item,
-            status: "active" as const,
+            status,
             activeAssignmentType,
             ...(role.properties?.startDateTime ? { activeFrom: role.properties.startDateTime } : {}),
             assignmentScheduleId: isSelfActivated ? item.assignmentScheduleId : undefined,
@@ -4896,14 +4787,6 @@ function returnOrThrowPartialAzureData(
   return result.items;
 }
 
-function retryTransientMicrosoftRead<T>(operation: () => Promise<T>): Promise<T> {
-  return retryOnceIf(
-    operation,
-    (error) => isTransientMicrosoftFailure(sanitizeErrorMessage(error)),
-    TRANSIENT_READ_RETRY_DELAY_MS
-  );
-}
-
 async function applyAzureRoleDefinitionMetadata(items: ActivationItem[], token: string, signal?: AbortSignal): Promise<ActivationItem[]> {
   const azureItems = items.filter((item): item is Extract<ActivationItem, { type: "azureRole" }> => item.type === "azureRole");
   const definitionIds = [...new Set(azureItems.map((item) => item.roleDefinitionId))];
@@ -4971,7 +4854,8 @@ async function getActivePimGroups(graphToken: string, signal?: AbortSignal): Pro
   ]);
   if (schedulesResult.status === "rejected") throw schedulesResult.reason;
   const schedules = schedulesResult.value;
-  const assignmentRequests = requestsResult.status === "fulfilled" ? requestsResult.value : [];
+  const assignmentRequests = requestsResult.status === "fulfilled"
+    ? requestsResult.value.filter((request) => getPendingActivationRequest(request)) : [];
   const groupIds = [
     ...new Set(
       [...schedules, ...assignmentRequests]
@@ -4984,7 +4868,9 @@ async function getActivePimGroups(graphToken: string, signal?: AbortSignal): Pro
     getPimGroupPolicyRequirementsBestEffort(graphToken, groupIds, signal)
   ]);
   const active = getActivePimGroupInstanceItems(schedules, groupInfos, policyRequirements);
-  return [...getPimGroupPendingRequestItems(assignmentRequests, groupInfos, policyRequirements), ...active];
+  const items = [...getPimGroupPendingRequestItems(assignmentRequests, groupInfos, policyRequirements), ...active];
+  if (requestsResult.status === "rejected") throw new PartialActivationDataError(sanitizeErrorMessage(requestsResult.reason), items);
+  return items;
 }
 
 function fetchPimGroupActiveInstances(graphToken: string, signal?: AbortSignal): Promise<PimGroupApi[]> {
@@ -5014,12 +4900,29 @@ async function activateItems(
     throw new Error("Duration must be greater than 0.");
   }
 
-  if (items.some((item) => item.activationPolicyState === "pending")) {
-    items = await enrichActivationPolicies(items);
-    if (items.some((item) => item.activationPolicyState === "pending")) throw new Error("QuickPIM++ could not verify the selected activation policy. Refresh access and retry.");
+  // Eligibility can remain cached for longer than the policy we trust at submission.
+  // Refresh only the selected stale items. The write and its validation are never retried here.
+  const [tokens, cache] = await Promise.all([getStoredTokens(), loadDataCache()]);
+  const tokenStatus = buildTokenStatus(tokens);
+  const toVerify = items.filter((item) => {
+    // A prepared item restored after worker restart predates any concurrent cache refresh.
+    if (options.revalidatePolicy) return true;
+    // Let the normal portal-recovery path handle a missing or expired credential.
+    if (!hasRequiredPortalToken(item.type, tokenStatus)) return false;
+    const source = cache.eligibleByTarget?.[item.type];
+    return item.activationPolicyState === "pending" || (source && !isCacheEntryFresh(
+      source, DEFAULT_ACTIVE_CACHE_TTL_MS, Date.now(), buildTargetCacheKey(tokenStatus, item.type)
+    ));
+  });
+  if (toVerify.length) {
+    const checked = await enrichActivationPolicies(toVerify, tokens);
+    if (checked.some((item) => item.activationPolicyState !== "ready")) {
+      throw new Error("QuickPIM++ could not verify the selected activation policy. Refresh access and retry.");
+    }
+    const byIdentity = new Map(checked.map((item) => [getActivationItemIdentity(item), item]));
+    items = items.map((item) => byIdentity.get(getActivationItemIdentity(item)) ?? item);
     validateQuickPimMessage({ action: "activateItems", items, durationHours, justification, ticketInfo, operationId: options.operationId || "policy-check" });
   }
-  const tokens = await getStoredTokens();
   const submittedAt = new Date().toISOString();
   const startDateTime = options.startDateTime || submittedAt;
   const executions = await mapWithConcurrency(
@@ -5424,6 +5327,10 @@ async function fetchAllPages<T>(url: string, token: string, signal?: AbortSignal
 }
 
 async function fetchJson<T>(url: string, token: string, signal?: AbortSignal): Promise<T> {
+  return readWithBackoff({ url, token }, () => fetchJsonOnce<T>(url, token, signal), signal);
+}
+
+async function fetchJsonOnce<T>(url: string, token: string, signal?: AbortSignal): Promise<T> {
   assertAllowedApiUrl(url);
   return fetchMicrosoftApi(url, {
     headers: {
@@ -5431,7 +5338,11 @@ async function fetchJson<T>(url: string, token: string, signal?: AbortSignal): P
       "Content-Type": "application/json"
     }
   }, MICROSOFT_API_READ_TIMEOUT_MS, async (response) => {
-    if (!response.ok) throw new Error(await getSafeApiErrorMessage(response));
+    if (!response.ok) {
+      const error = await readMicrosoftApiError(response);
+      if (error.status === 403 && !/403|forbidden/i.test(error.message)) error.message = `HTTP 403 · ${error.message}`;
+      throw error;
+    }
     return (await response.json()) as T;
   }, signal);
 }
@@ -5446,7 +5357,8 @@ async function fetchGraphBatch<T>(
   }
   const url = graphApiUrl("/v1.0/$batch");
   assertAllowedApiUrl(url, "graph");
-  return fetchMicrosoftApi(url, {
+  // This Graph batch contains GET subrequests only.
+  return readWithBackoff({ url, token }, () => fetchMicrosoftApi(url, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${token}`,
@@ -5454,9 +5366,9 @@ async function fetchGraphBatch<T>(
     },
     body: JSON.stringify({ requests })
   }, MICROSOFT_API_READ_TIMEOUT_MS, async (response) => {
-    if (!response.ok) throw new Error(await getSafeApiErrorMessage(response));
+    if (!response.ok) throw await readMicrosoftApiError(response);
     return (await response.json()) as GraphBatchResponse<T>;
-  }, signal);
+  }, signal), signal);
 }
 
 function chunkItems<T>(items: T[], chunkSize: number): T[][] {
@@ -5476,12 +5388,8 @@ async function safeJson(response: Response): Promise<unknown> {
   }
 }
 
-async function getSafeApiErrorMessage(response: Response): Promise<string> {
-  return (await readMicrosoftApiError(response)).message;
-}
-
 function dedupeItems(items: ActivationItem[]): ActivationItem[] {
-  return [...new Map(items.map((item) => [normalizeActivationItemId(getActivationItemIdentity(item)), item])).values()];
+  return [...new Map(items.map((item) => [getActivationRecordKey(item, normalizeActivationItemId(getActivationItemIdentity(item))), item])).values()];
 }
 
 async function persistTrackedSubmissionsBestEffort(requests: TrackedPimRequest[]): Promise<boolean> {

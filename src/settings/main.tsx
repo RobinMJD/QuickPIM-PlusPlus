@@ -1,10 +1,16 @@
+import { AccessIcon } from "../components/AccessIcon";
 import { RequestActivity, useRequestActivity } from "../components/RequestActivity";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 import { createRoot } from "react-dom/client";
 import "../styles.css";
+import "./settings.css";
+import { previewBackup, saveBundleDraft, saveReason, setAliasValue } from "./settingsChanges";
+import { AccountHeader, SettingsNavigation, SettingsSubnav, SourceOverview, UpcomingAccess, useRequestClock, type SettingsTab } from "./workspace";
 import { buildAccessCapabilityItems, buildTargetCacheKey, buildTokenCacheKey, buildTargetCacheKeys, getAccessSetupTargets, hasRequiredPortalToken } from "../lib/access";
 import { formatDateOnly, formatLocalDateTime, formatUtcDateTime } from "../lib/dateFormat";
 import {
+  DATA_CACHE_KEY,
+  sanitizeDataCache,
   DEFAULT_ACTIVE_CACHE_TTL_MS,
   DEFAULT_ELIGIBLE_CACHE_TTL_MS,
   STALE_ELIGIBLE_CACHE_TTL_MS,
@@ -19,7 +25,9 @@ import {
 import { DEFAULT_DURATION_OPTIONS, ENTRA_PORTAL_URLS, attachKnownTenantIdentities, coerceDurationForItems, formatLoadMessages, getDurationOptions, tabLabel as popupTabLabel } from "../lib/popupModel";
 import {
   DEFAULT_SETTINGS,
+  MAX_ALIASES, MAX_ALIAS_LENGTH, MAX_BUNDLES, MAX_BUNDLE_ITEMS, MAX_BUNDLE_NAME_LENGTH, MAX_SAVED_JUSTIFICATIONS,
   SETTINGS_KEY,
+  buildActivityHistoryEntryId,
   buildFeatureCacheKey,
   createBundleId,
   getDisplayName,
@@ -46,7 +54,7 @@ import {
 } from "../lib/notificationTest";
 import { TOKEN_STORAGE_KEYS } from "../lib/tokenStorage";
 import { isOperationTimeoutError } from "../lib/async";
-import { refreshTokenStatusFreshness } from "../lib/token";
+import { isTokenStatus, refreshTokenStatusFreshness } from "../lib/token";
 import {
   activationItemMatchesIdentity,
   getActivationItemIdentity,
@@ -56,7 +64,7 @@ import {
   normalizeActivationItemId
 } from "../lib/activationIdentity";
 import { sendRuntimeMessage } from "../lib/runtimeMessaging";
-import { savePopupDraft } from "../lib/popupDraft";
+import { loadPopupDraft, savePopupDraftIfUnchanged } from "../lib/popupDraft";
 import { sanitizePortalRecoveryStatus } from "../lib/portalRecoveryTabs";
 import { EXTENSION_DURATION_OPTIONS, buildTrackedRequestExtensionPlan, formatExtensionDuration } from "../lib/requestExtension";
 import { getIdentityContext } from "../lib/identityContext";
@@ -72,6 +80,7 @@ import {
   type ExtensionDistributionInfo
 } from "../lib/distribution";
 import {
+  BROWSER_SYNC_PENDING_PURGE_KEY,
   BROWSER_SYNC_LOCAL_STATE_KEY,
   BROWSER_SYNC_VERIFICATION_FRESHNESS_MS,
   formatBrowserSyncInstallationId,
@@ -96,6 +105,11 @@ import {
 } from "../lib/progress";
 import {
   REQUEST_TRACKING_KEY,
+  trackedRequestMatchesTokenIdentity,
+  trackedRequestIsContinuationOf,
+  isEndedActivationRequestStatus,
+  isTrackedRequestPending,
+  REQUEST_TRACKING_MAX_DUE_PER_RUN,
   getEffectiveTrackedRequestStatus,
   getNextTrackedExpiryReminderTime,
   getPendingTrackedRequestCount,
@@ -105,7 +119,6 @@ import {
 } from "../lib/requestTracking";
 import type { AccessSetupTarget, ActivationItem, ActivationSnapshot, ActivityAction, ActivityResult, PortalRecoveryFocusResult, PortalRecoveryOpenResult, PortalRecoveryStatus, PortalTokenRefreshResult, QuickPimBundle, QuickPimDataCache, QuickPimFeature, QuickPimSettings, ReferenceDataCache, TokenStatus, TrackedPimRequest, TrackedPimRequestStatus, TrackedPimRequestStore } from "../lib/types";
 
-type SettingsTab = "home" | "role-access" | "appearance" | "aliases" | "activation" | "justifications" | "bundles" | "activity" | "sync" | "diagnostics" | "backup" | "reset" | "about";
 type PreferencePage = "appearance" | "activation";
 type SettingsMutator = (current: QuickPimSettings) => QuickPimSettings;
 
@@ -131,16 +144,6 @@ const ACCESS_REFRESH_STEPS: readonly ProgressStepDefinition[] = [
   { id: "local", label: "Reading local access state", weight: 2, expectedDurationMs: 2_000 },
   { id: "sources", label: "Checking enabled Microsoft role sources", weight: 15, expectedDurationMs: 15_000 },
   { id: "save", label: "Saving access diagnostics and learned names", weight: 3, expectedDurationMs: 3_000 }
-];
-
-const NAV_SECTIONS: Array<{ title: string; tabs: SettingsTab[] }> = [
-  { title: "Overview", tabs: ["home"] },
-  { title: "Access", tabs: ["role-access"] },
-  { title: "Personalization", tabs: ["appearance", "aliases"] },
-  { title: "Activation", tabs: ["activation", "justifications", "bundles"] },
-  { title: "Review", tabs: ["activity"] },
-  { title: "Data & Support", tabs: ["sync", "diagnostics", "backup", "reset"] },
-  { title: "Product", tabs: ["about"] }
 ];
 
 interface ChangelogItem {
@@ -264,6 +267,7 @@ function SettingsApp() {
       if (areaName !== "local") {
         return;
       }
+      if (changes[DATA_CACHE_KEY]) setDataCache(sanitizeDataCache(changes[DATA_CACHE_KEY].newValue));
       if (!changes[REQUEST_TRACKING_KEY] && !changes[SETTINGS_KEY]) {
         return;
       }
@@ -277,17 +281,26 @@ function SettingsApp() {
       settingsRef.current = nextSettings;
       if (changes[REQUEST_TRACKING_KEY]) setTrackedRequests(nextTrackedRequests);
       if (changes[SETTINGS_KEY]) setSettings(nextSettings);
-      const serialized = stringifySettingsBackup(nextSettings, nextTrackedRequests);
-      if (!exportTextDirty.current) {
-        replaceExportText(serialized);
-      } else {
-        setExportBaselineText(serialized);
-        setExportExternalChange(true);
-      }
     }
     storageChangeEvent.addListener(handleStorageChange);
     return () => storageChangeEvent.removeListener(handleStorageChange);
   }, []);
+
+  useEffect(() => {
+    if (!isSettingsReady || tab !== "backup") return;
+    const serialized = stringifySettingsBackup(settings, trackedRequests);
+    if (!exportTextDirty.current || exportText === serialized) replaceExportText(serialized);
+    else if (serialized !== exportBaselineText) {
+      setExportBaselineText(serialized);
+      setExportExternalChange(true);
+    }
+  }, [tab, isSettingsReady, settings, trackedRequests]);
+
+  useEffect(() => {
+    if (!message || message.startsWith("Local QuickPIM++ data cleared.")) return;
+    const timeout = window.setTimeout(() => setMessage(""), 6000);
+    return () => window.clearTimeout(timeout);
+  }, [message]);
 
   useEffect(() => {
     if (!isSettingsReady || !sessionTokenRevision) {
@@ -305,6 +318,20 @@ function SettingsApp() {
     }, 350);
     return () => clearTimeout(timer);
   }, [isSettingsReady, sessionTokenRevision]);
+
+  // Session storage is unchanged when a token ages out. Expire the visible
+  // account at that boundary, without polling Microsoft or the worker.
+  useEffect(() => {
+    if (!tokenStatus) return;
+    const expiries = [tokenStatus.graph, tokenStatus.azureManagement, ...Object.values(tokenStatus.graphTargets || {})]
+      .filter((entry) => entry?.hasToken && !entry.isExpired)
+      .map((entry) => Date.parse(entry.expiresAt || "")).filter(Number.isFinite);
+    if (!expiries.length) return;
+    const timer = window.setTimeout(() => {
+      if (tokenStatusRef.current === tokenStatus) publishTokenStatus(refreshTokenStatusFreshness(tokenStatus));
+    }, Math.max(0, Math.min(2_147_483_647, Math.min(...expiries) - Date.now())));
+    return () => window.clearTimeout(timer);
+  }, [tokenStatus]);
 
   useEffect(() => {
     document.body.classList.toggle("dark-mode", settings.preferences.darkMode);
@@ -393,9 +420,6 @@ function SettingsApp() {
       setTrackedRequests(loadedTrackedRequests);
       settingsRef.current = loadedSettings;
       trackedRequestsRef.current = loadedTrackedRequests;
-      if (!exportTextDirty.current) {
-        replaceExportText(stringifySettingsBackup(loadedSettings, loadedTrackedRequests));
-      }
       setIsSettingsReady(true);
       const [loadedTokens, loadedCache, loadedReferenceData] = await Promise.all([
         readTokenStatusWithRetry(tokenStatusRef.current),
@@ -416,30 +440,34 @@ function SettingsApp() {
           ...(snapshot.active.errors || [])
         ]);
         const fetchedAt = Date.now();
-        effectiveTokenStatus = snapshot.tokenStatus || loadedTokens;
+        effectiveTokenStatus = isTokenStatus(snapshot.tokenStatus) ? snapshot.tokenStatus : loadedTokens;
         const snapshotTargetCacheKeys = buildTargetCacheKeys(effectiveTokenStatus, enabledRoleFeatures);
         targetCacheKeys = snapshotTargetCacheKeys;
         legacyCacheKey = buildFeatureCacheKey(buildTokenCacheKey(effectiveTokenStatus), enabledRoleFeatures);
-        nextCache = updateCacheFromTargetResults(
-          nextCache,
-          "eligible",
-          enabledRoleFeatures,
-          snapshot.eligibleByTarget || splitActivationResultByTarget(snapshot.eligible, enabledRoleFeatures),
-          fetchedAt,
-          snapshotTargetCacheKeys,
-          refreshStartedAt
-        );
-        nextCache = updateCacheFromTargetResults(
-          nextCache,
-          "active",
-          enabledRoleFeatures,
-          snapshot.activeByTarget || splitActivationResultByTarget(snapshot.active, enabledRoleFeatures),
-          fetchedAt,
-          snapshotTargetCacheKeys,
-          refreshStartedAt
-        );
+        if (snapshot.refreshed) {
+          nextCache = await loadDataCache();
+        } else {
+          nextCache = updateCacheFromTargetResults(
+            nextCache,
+            "eligible",
+            enabledRoleFeatures,
+            snapshot.eligibleByTarget || splitActivationResultByTarget(snapshot.eligible, enabledRoleFeatures),
+            fetchedAt,
+            snapshotTargetCacheKeys,
+            refreshStartedAt
+          );
+          nextCache = updateCacheFromTargetResults(
+            nextCache,
+            "active",
+            enabledRoleFeatures,
+            snapshot.activeByTarget || splitActivationResultByTarget(snapshot.active, enabledRoleFeatures),
+            fetchedAt,
+            snapshotTargetCacheKeys,
+            refreshStartedAt
+          );
+          await saveDataCache(nextCache);
+        }
         showProgressStep(3);
-        await saveDataCache(nextCache);
       }
 
       const now = Date.now();
@@ -450,9 +478,11 @@ function SettingsApp() {
         usableTtlMs: STALE_ELIGIBLE_CACHE_TTL_MS
       });
       const eligible = mergeTargetEntries(enabledRoleFeatures.map((target) => eligibleCache[target]?.entry), now, legacyCacheKey);
-      const nextReferenceData = learnReferenceDataFromItems(loadedReferenceData, eligible.items);
+      const nextReferenceData = options.showProgress
+        ? learnReferenceDataFromItems(loadedReferenceData, eligible.items)
+        : loadedReferenceData;
       showProgressStep(3);
-      await saveReferenceData(nextReferenceData);
+      if (options.showProgress) await saveReferenceData(nextReferenceData);
       setItems(applyDisplayData(
         attachKnownTenantIdentities(eligible.items, effectiveTokenStatus),
         loadedSettings,
@@ -625,31 +655,36 @@ function SettingsApp() {
 
     const snapshot = await fetchActivationSnapshot(refreshTargets);
     const fetchedAt = Date.now();
-    const snapshotTokenStatus = snapshot.tokenStatus || latestTokens;
+    const snapshotTokenStatus = isTokenStatus(snapshot.tokenStatus) ? snapshot.tokenStatus : latestTokens;
     const snapshotTargetCacheKeys = buildTargetCacheKeys(snapshotTokenStatus, enabledRoleFeatures);
     const legacyCacheKey = buildFeatureCacheKey(buildTokenCacheKey(snapshotTokenStatus), enabledRoleFeatures);
     const eligibleResultsByTarget = snapshot.eligibleByTarget || splitActivationResultByTarget(snapshot.eligible, refreshTargets);
     const activeResultsByTarget = snapshot.activeByTarget || splitActivationResultByTarget(snapshot.active, refreshTargets);
-    let nextCache = updateCacheFromTargetResults(
-      currentCache,
-      "eligible",
-      refreshTargets,
-      eligibleResultsByTarget,
-      fetchedAt,
-      snapshotTargetCacheKeys,
-      refreshStartedAt
-    );
-    nextCache = updateCacheFromTargetResults(
-      nextCache,
-      "active",
-      refreshTargets,
-      activeResultsByTarget,
-      fetchedAt,
-      snapshotTargetCacheKeys,
-      refreshStartedAt
-    );
+    let nextCache: QuickPimDataCache;
     onProgress(3, "Saving access diagnostics and learned names");
-    await saveDataCache(nextCache);
+    if (snapshot.refreshed) {
+      nextCache = await loadDataCache();
+    } else {
+      nextCache = updateCacheFromTargetResults(
+        currentCache,
+        "eligible",
+        refreshTargets,
+        eligibleResultsByTarget,
+        fetchedAt,
+        snapshotTargetCacheKeys,
+        refreshStartedAt
+      );
+      nextCache = updateCacheFromTargetResults(
+        nextCache,
+        "active",
+        refreshTargets,
+        activeResultsByTarget,
+        fetchedAt,
+        snapshotTargetCacheKeys,
+        refreshStartedAt
+      );
+      await saveDataCache(nextCache);
+    }
     const eligibleCache = getTargetEntriesFromCache(nextCache, "eligible", enabledRoleFeatures, snapshotTargetCacheKeys, {
       legacyCacheKey,
       now: fetchedAt,
@@ -663,7 +698,10 @@ function SettingsApp() {
     });
     const eligible = mergeTargetEntries(enabledRoleFeatures.map((target) => eligibleCache[target]?.entry), fetchedAt, legacyCacheKey);
     const active = mergeTargetEntries(enabledRoleFeatures.map((target) => activeCache[target]?.entry), fetchedAt, legacyCacheKey);
-    const nextReferenceData = learnReferenceDataFromItems(currentReferenceData, [...eligible.items, ...active.items]);
+    const nextReferenceData = learnReferenceDataFromItems(
+      currentReferenceData,
+      [...eligible.items, ...active.items].filter((item) => refreshTargets.includes(item.type))
+    );
     await saveReferenceData(nextReferenceData);
     publishTokenStatus(snapshotTokenStatus);
     setDataCache(nextCache);
@@ -713,6 +751,7 @@ function SettingsApp() {
         { action: "refreshPortalTokens" },
         { timeoutMs: PORTAL_TOKEN_REFRESH_TIMEOUT_MS, timeoutMessage: "Portal token scan timed out. Continuing with the currently captured tokens." }
       );
+      if (!isTokenStatus(result?.tokenStatus)) throw new Error("Portal scan did not return an account status.");
       return result.tokenStatus;
     } catch (scanError) {
       setError(scanError instanceof Error ? scanError.message : String(scanError));
@@ -736,9 +775,6 @@ function SettingsApp() {
         const merged = await mutateSettingsViaBackground(mutator);
         setSettings(merged);
         settingsRef.current = merged;
-        if (!exportTextDirty.current) {
-          replaceExportText(stringifySettingsBackup(merged, trackedRequestsRef.current));
-        }
         setError("");
         setMessage(successMessage);
         return true;
@@ -785,6 +821,7 @@ function SettingsApp() {
         graph: { hasToken: false },
         azureManagement: { hasToken: false }
       });
+      setItems([]);
       setError("");
       setMessage("Captured tokens cleared.");
     } catch (clearError) {
@@ -865,13 +902,14 @@ function SettingsApp() {
       setTrackedRequests({ version: 1, requests: [] });
       settingsRef.current = DEFAULT_SETTINGS;
       trackedRequestsRef.current = { version: 1, requests: [] };
-      replaceExportText(stringifySettingsBackup(DEFAULT_SETTINGS));
+      replaceExportText("");
       setError("");
-      setMessage("All QuickPIM++ data was cleared.");
-      if (!isTestRuntime()) {
-        window.location.hash = "#home";
-        window.location.reload();
-      }
+      const syncOutcome = await chrome.storage.local.get(BROWSER_SYNC_PENDING_PURGE_KEY)
+        .then((result) => result[BROWSER_SYNC_PENDING_PURGE_KEY]
+          ? "Shared deletion is pending. Sync stays paused until the browser can retry."
+          : "The deletion request was written to browser sync. Delivery to other devices is unverified.")
+        .catch(() => "The shared deletion status could not be verified.");
+      setMessage(`Local QuickPIM++ data cleared. ${syncOutcome}`);
       return true;
     } catch (resetError) {
       setMessage("");
@@ -881,6 +919,8 @@ function SettingsApp() {
   }
 
   function transitionToTab(nextTab: SettingsTab, updateHash = true) {
+    if (document.scrollingElement) document.scrollingElement.scrollTop = 0;
+    setMessage((previous) => previous.startsWith("Local QuickPIM++ data cleared.") ? "" : previous);
     const flush = pendingTabFlushRef.current?.();
     if (flush) {
       pendingPreferenceFlush.current = flush.catch(() => undefined);
@@ -895,39 +935,23 @@ function SettingsApp() {
     transitionToTab(nextTab);
   }
 
+  const identity = getIdentityContext(tokenStatus);
+  const visibleItems = useMemo(() => {
+    if (identity.mismatch) return [];
+    const enabled = getEnabledRoleFeatures(settings);
+    return items.filter((item) => enabled.includes(item.type)
+      && (!identity.tenantId || !item.tenantId || item.tenantId.toLowerCase() === identity.tenantId.toLowerCase())
+      && (!identity.principalId || !item.principalId || item.principalId.toLowerCase() === identity.principalId.toLowerCase()));
+  }, [identity.mismatch, identity.principalId, identity.tenantId, items, settings.preferences.enabledFeatures]);
   return (
-    <main className="settings-shell">
-      <header className="settings-header">
-        <div className="brand">
-          <img src="/img/QuickPim48.png" alt="" />
-          <div>
-            <div className="settings-brand-title">
-              <h1>QuickPIM++ Settings</h1>
-              <span className="settings-header-version">v{APP_VERSION}</span>
-            </div>
-            <p>Set up role access, personalize the popup, configure activation, and manage local data.</p>
-          </div>
-        </div>
-        <button className="btn" onClick={() => void requestEligibleRefresh()} disabled={isEligibleRefreshQueued || isRefreshingEligible || isRefreshingAccess}>
-          {isRefreshingEligible ? (
-            <span className="loading-inline">
-              <span className="spinner" aria-hidden="true" />
-              <span>Refreshing eligible items...</span>
-            </span>
-          ) : isEligibleRefreshQueued ? (
-            <span className="loading-inline">
-              <span className="spinner" aria-hidden="true" />
-              <span>Waiting to refresh...</span>
-            </span>
-          ) : (
-            "Refresh eligible items"
-          )}
-        </button>
-      </header>
-
+    <main className="settings-shell workspace">
+      <SettingsNavigation tab={tab} onSelect={selectTab} />
       <section className="settings-content">
+        <AccountHeader identity={identity} />
         {error && eligibleRefreshProgress?.status !== "error" && accessRefreshProgress?.status !== "error" ? (
-          <p className="message error" role="alert">{error}</p>
+          <p className="message error" role="alert">{error}
+            {!isSettingsReady || !tokenStatus ? <button className="btn" onClick={() => void refresh()}>Retry loading settings</button> : null}
+          </p>
         ) : null}
         {message ? <p className={message === "Settings saved." ? "message success" : "message"} role="status">{message}</p> : null}
         {eligibleRefreshProgress ? (
@@ -944,38 +968,23 @@ function SettingsApp() {
             progress={accessRefreshProgress}
           />
         ) : null}
-        <div className={`settings-layout ${isSettingsReady ? "" : "settings-loading"}`} aria-busy={!isSettingsReady}>
-          <nav className="settings-nav" aria-label="Settings sections">
-            {NAV_SECTIONS.map((section) => (
-              <div className="settings-nav-group" key={section.title}>
-                <p className="settings-nav-heading">{section.title}</p>
-                {section.tabs.map((item) => (
-                  <button key={item} className={tab === item ? "active" : ""} onClick={() => selectTab(item)}>
-                    <SettingsNavIcon tab={item} />
-                    <span>{tabLabel(item)}</span>
-                  </button>
-                ))}
-              </div>
-            ))}
-          </nav>
-          <div>
-            {tab === "home" ? <HomePanel onNavigate={selectTab} /> : null}
+        <div className={`settings-layout ${isSettingsReady ? "" : "settings-loading"}`} aria-busy={!isSettingsReady} inert={!isSettingsReady}>
+          <div className="workspace-view">
+            <SettingsSubnav tab={tab} onSelect={selectTab} />
             {tab === "about" ? <AboutPanel tokenStatus={tokenStatus} /> : null}
-            {tab === "role-access" ? (
+            {tab === "home" || tab === "role-access" ? (
               <section className="panel role-access-page">
-                <div className="preferences-title-row">
-                  <div>
-                    <h2>Role Access</h2>
-                    <p className="muted">Review captured Microsoft access, recover missing role data, and manage local access artifacts.</p>
-                  </div>
-                </div>
                 <AccessSetupPanel
-                  embedded
+                  overview={tab === "home"}
+                  unavailable={Boolean(error && !tokenStatus)}
+                  onNavigate={selectTab}
+                  onRefreshAll={requestEligibleRefresh}
                   settings={settings}
                   tokenStatus={tokenStatus}
                   dataCache={dataCache}
                   isRefreshingAccess={isRefreshingAccess}
                   isRefreshingEligible={isRefreshingEligible || isEligibleRefreshQueued}
+                  isQueued={isEligibleRefreshQueued}
                   onSave={persist}
                   onFlushPreferences={async () => {
                     await initialSettingsHydration.current;
@@ -991,12 +1000,15 @@ function SettingsApp() {
                   onScanPortalTabsForTokens={scanPortalTabsForTokens}
                   onClearTokens={clearCapturedTokens}
                 />
+                {tab === "home" ? <UpcomingAccess settings={settings} tokenStatus={tokenStatus} dataCache={dataCache}
+                  requests={trackedRequests.requests} onNavigate={selectTab} /> : null}
               </section>
             ) : null}
             {tab === "activity" ? (
               <ActivityPanel
+                identity={identity}
                 settings={settings}
-                items={items}
+                items={visibleItems}
                 referenceData={referenceData}
                 trackedRequests={trackedRequests}
                 onTrackedRequestsChange={setTrackedRequests}
@@ -1006,21 +1018,21 @@ function SettingsApp() {
             {tab === "aliases" ? (
               <AliasesPanel
                 settings={settings}
-                items={items}
+                items={visibleItems}
                 referenceData={referenceData}
                 onMutate={persistMutation}
                 onClearReferenceData={clearLearnedReferences}
               />
             ) : null}
             {tab === "justifications" ? <JustificationsPanel settings={settings} onMutate={persistMutation} /> : null}
-            {tab === "bundles" ? <BundlesPanel settings={settings} items={items} referenceData={referenceData} onMutate={persistMutation} /> : null}
+            {tab === "bundles" ? <BundlesPanel settings={settings} items={visibleItems} referenceData={referenceData} onMutate={persistMutation} /> : null}
             {tab === "activation" ? (
               <PreferencesPanel page="activation" settings={settings} onSave={persist} navigationFlushRef={pendingTabFlushRef} />
             ) : null}
             {tab === "appearance" ? (
               <PreferencesPanel page="appearance" settings={settings} onSave={persist} navigationFlushRef={pendingTabFlushRef} />
             ) : null}
-            {tab === "backup" && isSettingsReady ? (
+            {tab === "backup" && isSettingsReady && exportBaselineText ? (
               <DataPanel
                 settings={settings}
                 trackedRequests={trackedRequests}
@@ -1034,7 +1046,7 @@ function SettingsApp() {
                 onError={setError}
               />
             ) : null}
-            {tab === "backup" && !isSettingsReady ? (
+            {tab === "backup" && (!isSettingsReady || !exportBaselineText) ? (
               <section className="panel" aria-busy="true">
                 <h2>Backup & Restore</h2>
                 <p className="muted">Loading saved settings...</p>
@@ -1048,7 +1060,7 @@ function SettingsApp() {
                 trackedRequests={trackedRequests}
               />
             ) : null}
-            {tab === "sync" ? <BrowserSyncPanel settings={settings} /> : null}
+            {tab === "sync" ? <BrowserSyncPanel settings={settings} onBackup={() => selectTab("backup")} /> : null}
             {tab === "reset" ? <ResetDataPanel onNavigate={selectTab} onReset={resetExtensionData} /> : null}
           </div>
         </div>
@@ -1057,7 +1069,7 @@ function SettingsApp() {
   );
 }
 
-function HomePanel({ onNavigate }: { onNavigate: (tab: SettingsTab) => void }) {
+function ChangelogPanel() {
   const [changelog, setChangelog] = useState<ChangelogItem[]>([]);
   const [isLoadingChangelog, setIsLoadingChangelog] = useState(true);
   const [changelogError, setChangelogError] = useState("");
@@ -1090,36 +1102,6 @@ function HomePanel({ onNavigate }: { onNavigate: (tab: SettingsTab) => void }) {
 
   return (
     <section className="home-stack">
-      <div className="panel home-hero">
-        <div>
-          <h2>QuickPIM++ is a local-first activation console</h2>
-          <p className="muted">
-            Use one compact popup to activate eligible Microsoft Entra roles, PIM groups, and Azure roles with saved reasons,
-            bundles, aliases, favorites, and local learned names.
-          </p>
-        </div>
-        <div className="home-feature-grid">
-          <div>
-            <strong>Daily activation</strong>
-            <span>Select roles, continue, then review duration and justification only when needed.</span>
-          </div>
-          <div>
-            <strong>Local setup</strong>
-            <span>Portal tokens stay in this browser session. Selected preferences and history can sync through your browser account.</span>
-          </div>
-          <div>
-            <strong>Cleaner management</strong>
-            <span>Manage aliases, justifications, bundles, popup defaults, access setup, and import/export in one place.</span>
-          </div>
-        </div>
-        <div className="button-row home-quick-links" aria-label="Settings shortcuts">
-          <button className="btn" onClick={() => onNavigate("role-access")}>Role Access</button>
-          <button className="btn" onClick={() => onNavigate("appearance")}>Popup & Appearance</button>
-          <button className="btn" onClick={() => onNavigate("activation")}>Activation & Notifications</button>
-          <button className="btn" onClick={() => onNavigate("activity")}>Activity & Usage</button>
-        </div>
-      </div>
-
       <div className="panel">
         <div className="panel-title-row">
           <div>
@@ -1160,38 +1142,12 @@ function HomePanel({ onNavigate }: { onNavigate: (tab: SettingsTab) => void }) {
   );
 }
 
-function SettingsNavIcon({ tab }: { tab: SettingsTab }) {
-  const pathByTab: Record<SettingsTab, string[]> = {
-    home: ["M3 11.5 12 4l9 7.5", "M5 10.5V20h14v-9.5", "M9 20v-6h6v6"],
-    "role-access": ["M12 3l7 3v5c0 4.5-2.8 8.1-7 10-4.2-1.9-7-5.5-7-10V6l7-3z", "M9.5 12.5l1.8 1.8 3.8-4.4"],
-    appearance: ["M3 5h18v12H3z", "M8 21h8", "M12 17v4"],
-    activation: ["M12 3v3", "M12 18v3", "M6.6 6.6l2.1 2.1", "M15.3 15.3l2.1 2.1", "M5 12h3", "M16 12h3", "M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z"],
-    activity: ["M4 19h16", "M7 16V8", "M12 16V5", "M17 16v-6"],
-    aliases: ["M4 7h16", "M7 4v6", "M17 4v6", "M6 14h7", "M6 18h11"],
-    justifications: ["M6 4h9l3 3v13H6z", "M14 4v4h4", "M9 12h6", "M9 16h6"],
-    bundles: ["M5 7h14v5H5z", "M7 12v5h10v-5", "M9 7V5h6v2"],
-    sync: ["M7 7a5 5 0 0 1 8.6-3.5L18 6", "M17 17a5 5 0 0 1-8.6 3.5L6 18", "M18 2v4h-4", "M6 22v-4h4"],
-    diagnostics: ["M4 5h16", "M4 12h16", "M4 19h16", "M8 5v14", "M16 5v14"],
-    backup: ["M5 5h14v14H5z", "M8 9h8", "M8 13h8", "M8 17h5"],
-    reset: ["M4 7h16", "M9 7V4h6v3", "M7 7l1 14h8l1-14", "M10 11v6", "M14 11v6"],
-    about: ["M12 17v-5", "M12 8h.01", "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z"]
-  };
-  return (
-    <span className="settings-nav-icon" aria-hidden="true">
-      <svg viewBox="0 0 24 24">
-        {pathByTab[tab].map((path) => (
-          <path d={path} key={path} />
-        ))}
-      </svg>
-    </span>
-  );
-}
-
 function AboutPanel({
   tokenStatus
 }: {
   tokenStatus: TokenStatus | null;
 }) {
+  const [showChangelog, setShowChangelog] = useState(false);
   const manifest = chrome.runtime.getManifest();
   const appName = sanitizeManifestText(manifest.name) || APP_NAME;
   return (
@@ -1236,12 +1192,20 @@ function AboutPanel({
           </p>
         </div>
       </div>
+      <button className="btn" aria-expanded={showChangelog} onClick={() => setShowChangelog(!showChangelog)}>
+        {showChangelog ? "Hide changelog" : "Show changelog"}
+      </button>
+      {showChangelog ? <ChangelogPanel /> : null}
     </section>
   );
 }
 
 function AccessSetupPanel({
-  embedded = false,
+  overview,
+  unavailable,
+  isQueued,
+  onNavigate,
+  onRefreshAll,
   settings,
   tokenStatus,
   dataCache,
@@ -1253,7 +1217,11 @@ function AccessSetupPanel({
   onScanPortalTabsForTokens,
   onClearTokens
 }: {
-  embedded?: boolean;
+  overview: boolean;
+  unavailable: boolean;
+  isQueued: boolean;
+  onNavigate: (tab: SettingsTab) => void;
+  onRefreshAll: () => void;
   settings: QuickPimSettings;
   tokenStatus: TokenStatus | null;
   dataCache: QuickPimDataCache;
@@ -1270,6 +1238,8 @@ function AccessSetupPanel({
   const [portalRecoveryStatus, setPortalRecoveryStatus] = useState<PortalRecoveryStatus>(() => emptyPortalRecoveryStatus());
   const [portalRecoveryError, setPortalRecoveryError] = useState("");
   const portalSetupInFlight = useRef(false);
+  const portalPoll = useRef<AbortController | null>(null);
+  useEffect(() => () => portalPoll.current?.abort(), []);
   const portalRecheckInFlight = useRef(false);
   const enabledRoleFeatures = useMemo(() => getEnabledRoleFeatures(settings), [settings]);
   const accessStatus = useMemo(() => buildAccessCapabilityItems(tokenStatus, dataCache, enabledRoleFeatures), [dataCache, enabledRoleFeatures, tokenStatus]);
@@ -1327,11 +1297,13 @@ function AccessSetupPanel({
     );
   }
 
-  async function runPortalSetup() {
+  async function runPortalSetup(source?: AccessSetupTarget) {
     if (portalSetupInFlight.current || portalRecheckInFlight.current || isRefreshingAccess || isRefreshingEligible) {
       return;
     }
     portalSetupInFlight.current = true;
+    const controller = new AbortController();
+    portalPoll.current = controller;
     setIsRunningSetup(true);
     setPortalRecoveryError("");
     let latestRecoveryStatus = portalRecoveryStatus;
@@ -1344,8 +1316,11 @@ function AccessSetupPanel({
       const latestSettings = await onFlushPreferences();
       const currentDataCache = await loadDataCache();
       const currentFeatures = getEnabledRoleFeatures(latestSettings);
-      const initialTargets = getAccessSetupTargets(buildAccessCapabilityItems(tokenStatus, currentDataCache, currentFeatures));
+      const initialTargets = getAccessSetupTargets(buildAccessCapabilityItems(tokenStatus, currentDataCache, currentFeatures))
+        .filter((target) => !source || source === target);
+      if (!initialTargets.length) return;
       const scannedTokens = await onScanPortalTabsForTokens();
+      if (controller.signal.aborted) return;
       const remainingTargets = getAccessSetupTargets(
         buildAccessCapabilityItems(scannedTokens, currentDataCache, currentFeatures)
       ).filter((target) => initialTargets.includes(target));
@@ -1361,7 +1336,9 @@ function AccessSetupPanel({
         return;
       }
 
-      const tokenRefresh = await waitForPortalTokens(remainingTargets, scannedTokens, onScanPortalTabsForTokens);
+      if (latestRecoveryStatus.state === "interactionRequired" || controller.signal.aborted) return;
+      const tokenRefresh = await waitForPortalTokens(remainingTargets, scannedTokens, onScanPortalTabsForTokens, controller.signal);
+      if (controller.signal.aborted) return;
       latestRecoveryStatus = tokenRefresh.recoveryStatus;
       publishPortalRecoveryStatus(tokenRefresh.recoveryStatus);
       if (tokenRefresh.changedTargets.length) {
@@ -1380,12 +1357,16 @@ function AccessSetupPanel({
         });
       }
     } catch (setupError) {
+      if (controller.signal.aborted) return;
       setPortalRecoveryError(setupError instanceof Error ? setupError.message : String(setupError));
     } finally {
       try {
-        latestRecoveryStatus = await readPortalRecoveryStatus(latestRecoveryStatus);
-        publishPortalRecoveryStatus(latestRecoveryStatus);
+        if (!controller.signal.aborted) {
+          latestRecoveryStatus = await readPortalRecoveryStatus(latestRecoveryStatus);
+          publishPortalRecoveryStatus(latestRecoveryStatus);
+        }
       } finally {
+        portalPoll.current = null;
         portalSetupInFlight.current = false;
         setIsRunningSetup(false);
       }
@@ -1432,64 +1413,81 @@ function AccessSetupPanel({
     }
   }
 
+  const busy = isRunningSetup || isRecheckingPortalTabs || isRefreshingAccess || isRefreshingEligible;
+  const needsInteraction = portalRecoveryStatus.state === "interactionRequired";
   return (
-    <section className={`${embedded ? "access-setup-section" : "panel"} permissions-panel`}>
+    <section className="access-setup-section permissions-panel">
       <div className="panel-title-row">
         <div>
-          <h2>Access status & recovery</h2>
-          <p className="muted">
-            {setupTargets.length
-              ? `${setupTargets.length} area(s) need a portal refresh or are limited by the captured portal token.`
-              : enabledRoleFeatures.length
-                ? "QuickPIM++ can use the currently captured portal tokens for all enabled feature areas."
-                : "No role features are enabled, so no portal access is required."}
-          </p>
+          <h2>{overview ? "Access overview" : "Role Access"}</h2>
+          <p className="muted">{overview
+            ? `${new Date().toLocaleDateString(undefined, { dateStyle: "full" })} · Times in ${Intl.DateTimeFormat().resolvedOptions().timeZone}`
+            : "Check a source or reconnect to Microsoft to recover access."}</p>
         </div>
-        <button className={`btn ${warningIgnored ? "" : "subtle"}`} onClick={() => void setIgnored(!warningIgnored)}>
-          {warningIgnored ? "Show access warning" : "Ignore access warning"}
+        <button className="btn" onClick={onRefreshAll} disabled={busy || !enabledRoleFeatures.length}>
+          {isRefreshingEligible ? <span className="loading-inline"><span className="spinner" aria-hidden="true" />{isQueued ? "Waiting to refresh..." : "Refreshing eligible items..."}</span>
+            : overview ? "Refresh all" : "Refresh eligible items"}
         </button>
       </div>
-
-      {identity.label ? (
-        <div className={`access-identity ${identity.mismatch ? "mismatch" : ""}`} title={identity.detail}>
-          <strong>Microsoft context</strong>
-          <span className="access-identity-value">
-            {identity.principalName || identity.principalId || "Microsoft account"}
-            {identity.tenantId ? ` / tenant ${identity.tenantId}` : ""}
-          </span>
-          {identity.mismatch ? <span>Different accounts or tenants were captured. Refresh from one account before submitting requests.</span> : null}
+      {unavailable ? <p className="muted">Access status unavailable.</p> : <SourceOverview sources={accessStatus} tokenStatus={tokenStatus} busy={busy} onNavigate={onNavigate}
+        interactionRequired={needsInteraction}
+        onRecover={(target) => void runPortalSetup(target)}
+        onCheck={(target) => void onRefreshAccessData(undefined, [target])} />}
+      {!overview || needsInteraction ? <>
+        <div className="panel-title-row">
+          <div>
+            <h3>Access status & recovery</h3>
+            <p className="muted">
+              {setupTargets.length
+                ? `${setupTargets.length} ${setupTargets.length === 1 ? "source needs" : "sources need"} a portal refresh or additional access.`
+                : enabledRoleFeatures.length
+                  ? "QuickPIM++ can use the currently captured portal tokens for all enabled feature areas."
+                  : "No role features are enabled, so no portal access is required."}
+            </p>
+          </div>
+          <button className={`btn ${warningIgnored ? "" : "subtle"}`} onClick={() => void setIgnored(!warningIgnored)}>
+            {warningIgnored ? "Show access warning" : "Ignore access warning"}
+          </button>
         </div>
-      ) : null}
 
-      <div className="button-row settings-action-lead">
-        <button className="btn primary" onClick={() => void runPortalSetup()} disabled={isRunningSetup || isRecheckingPortalTabs || isRefreshingAccess || isRefreshingEligible || (!setupTargets.length && portalRecoveryStatus.state === "idle")}>
-          {isRunningSetup ? (
-            <span className="loading-inline">
-              <span className="spinner" aria-hidden="true" />
-              <span>Checking portal access...</span>
+        {identity.label ? (
+          <div className={`access-identity ${identity.mismatch ? "mismatch" : ""}`} title={identity.detail}>
+            <strong>Microsoft context</strong>
+            <span className="access-identity-value">
+              {identity.principalName || identity.principalId || "Microsoft account"}
+              {identity.tenantId ? ` / tenant ${identity.tenantId}` : ""}
             </span>
-          ) : (
-            portalRecoveryStatus.state === "interactionRequired" ? "Continue Microsoft sign-in" : "Open missing portal pages"
-          )}
-        </button>
-        <button
-          className="btn"
-          onClick={() => void recheckPortalAccess()}
-          disabled={isRunningSetup || isRecheckingPortalTabs || isRefreshingAccess || isRefreshingEligible}
-        >
-          {isRecheckingPortalTabs && !isRefreshingAccess ? (
-            <span className="loading-inline">
-              <span className="spinner" aria-hidden="true" />
-              <span>{isRecheckingPortalTabs ? "Scanning portal tabs..." : "Rechecking access..."}</span>
-            </span>
-          ) : (
-            "Recheck now"
-          )}
-        </button>
-        <button className="btn danger" onClick={() => void onClearTokens()} disabled={isRunningSetup || isRecheckingPortalTabs || isRefreshingAccess || isRefreshingEligible}>
-          Clear captured tokens
-        </button>
-      </div>
+            {identity.mismatch ? <span>Different accounts or tenants were captured. Refresh from one account before submitting requests.</span> : null}
+          </div>
+        ) : null}
+
+        <div className="button-row settings-action-lead">
+          <button className="btn primary" onClick={() => void runPortalSetup()} disabled={isRunningSetup || isRecheckingPortalTabs || isRefreshingAccess || isRefreshingEligible || (!setupTargets.length && portalRecoveryStatus.state === "idle")}>
+            {isRunningSetup ? (
+              <span className="loading-inline">
+                <span className="spinner" aria-hidden="true" />
+                <span>Checking portal access...</span>
+              </span>
+            ) : (
+              portalRecoveryStatus.state === "interactionRequired" ? "Continue Microsoft sign-in" : "Open missing portal pages"
+            )}
+          </button>
+          <button
+            className="btn"
+            onClick={() => void recheckPortalAccess()}
+            disabled={isRunningSetup || isRecheckingPortalTabs || isRefreshingAccess || isRefreshingEligible}
+          >
+            {isRecheckingPortalTabs && !isRefreshingAccess ? (
+              <span className="loading-inline">
+                <span className="spinner" aria-hidden="true" />
+                <span>{isRecheckingPortalTabs ? "Scanning portal tabs..." : "Rechecking access..."}</span>
+              </span>
+            ) : (
+              "Recheck now"
+            )}
+          </button>
+        </div>
+      </> : null}
       {portalRecoveryStatus.state === "interactionRequired" ? (
         <section className="portal-interaction-panel" role="status">
           <span className="portal-interaction-icon" aria-hidden="true">!</span>
@@ -1513,27 +1511,37 @@ function AccessSetupPanel({
         </section>
       ) : null}
       {portalRecoveryError ? <p className="message error" role="alert">{portalRecoveryError}</p> : null}
-      <p className="muted">
-        QuickPIM++ only uses tokens captured from Microsoft portal pages. Recovery pages open in a collapsed background group and close
-        automatically when access is ready. Expand the group only if Microsoft requires sign-in, tenant selection, or another prompt.
-      </p>
+      {!overview ? <details className="workspace-disclosure">
+        <summary>Access details and recovery guide</summary>
+        <p className="muted">
+          QuickPIM++ only uses tokens captured from Microsoft portal pages. Recovery pages open in a collapsed background group and close
+          automatically when access is ready. Expand the group only if Microsoft requires sign-in, tenant selection, or another prompt.
+        </p>
 
-      <div className="permission-list">
-        {accessStatus.map((item) => (
-          <AccessStatusRow item={item} key={item.target} />
-        ))}
-        {!accessStatus.length ? <p className="muted">Enable Entra Roles, PIM Groups, or Azure Roles in Popup & Appearance to add access checks.</p> : null}
-      </div>
+        <div className="permission-list">
+          {accessStatus.map((item) => (
+            <AccessStatusRow item={item} key={item.target} />
+          ))}
+          {!accessStatus.length ? <p className="muted">Enable Entra Roles, PIM Groups, or Azure Roles in Popup & Appearance to add access checks.</p> : null}
+        </div>
 
-      <div className="settings-subsection tutorial-section">
-        <h3>Quick Tutorial</h3>
-        <ol className="tutorial-list">
-          <li>Use Open missing portal pages to load the required Microsoft pages in a collapsed background tab group.</li>
-          <li>QuickPIM++ closes its temporary pages after access is captured. Expand the group only if Microsoft requires interaction.</li>
-          <li>Return to QuickPIM++ and use Recheck now if the automatic refresh has not picked up the new portal token yet.</li>
-          <li>QuickPIM++ keeps learned role, group, subscription, and scope names locally so old friendly names can still be displayed later.</li>
-        </ol>
-      </div>
+        <div className="settings-subsection tutorial-section">
+          <h3>Quick Tutorial</h3>
+          <ol className="tutorial-list">
+            <li>Use Open missing portal pages to load the required Microsoft pages in a collapsed background tab group.</li>
+            <li>QuickPIM++ closes its temporary pages after access is captured. Expand the group only if Microsoft requires interaction.</li>
+            <li>Return to QuickPIM++ and use Recheck now if the automatic refresh has not picked up the new portal token yet.</li>
+            <li>QuickPIM++ keeps learned role, group, subscription, and scope names locally so old friendly names can still be displayed later.</li>
+          </ol>
+        </div>
+      </details> : null}
+      {!overview ? <details className="workspace-disclosure">
+        <summary>Clear session access</summary>
+        <p>Remove captured tokens for all sources from this browser session. You will need to reconnect before making requests.</p>
+        <button className="btn danger" onClick={() => void onClearTokens()} disabled={isRunningSetup || isRecheckingPortalTabs || isRefreshingAccess || isRefreshingEligible}>
+          Clear captured tokens
+        </button>
+      </details> : null}
     </section>
   );
 }
@@ -1636,13 +1644,14 @@ async function readPortalRecoveryStatus(
 async function waitForPortalTokens(
   targets: AccessSetupTarget[],
   baselineTokens: TokenStatus,
-  scanPortalTabsForTokens: () => Promise<TokenStatus>
+  scanPortalTabsForTokens: () => Promise<TokenStatus>,
+  signal: AbortSignal
 ): Promise<{ tokens: TokenStatus; changedTargets: AccessSetupTarget[]; recoveryStatus: PortalRecoveryStatus }> {
   let latestTokens = baselineTokens;
   let changedTargets: AccessSetupTarget[] = [];
   let recoveryStatus = emptyPortalRecoveryStatus();
   const deadline = Date.now() + PORTAL_TOKEN_WAIT_TIMEOUT_MS;
-  while (Date.now() < deadline) {
+  while (!signal.aborted && Date.now() < deadline) {
     [latestTokens, recoveryStatus] = await Promise.all([
       scanPortalTabsForTokens(),
       readPortalRecoveryStatus(recoveryStatus)
@@ -1654,9 +1663,18 @@ async function waitForPortalTokens(
     if (recoveryStatus.state === "interactionRequired") {
       break;
     }
-    await delay(Math.min(PORTAL_TOKEN_POLL_INTERVAL_MS, Math.max(0, deadline - Date.now())));
+    if (signal.aborted) break;
+    await new Promise<void>((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, Math.min(PORTAL_TOKEN_POLL_INTERVAL_MS, Math.max(0, deadline - Date.now())));
+      signal.addEventListener("abort", finish, { once: true });
+    });
   }
-  if (changedTargets.length !== targets.length && recoveryStatus.state !== "interactionRequired") {
+  if (!signal.aborted && changedTargets.length !== targets.length && recoveryStatus.state !== "interactionRequired") {
     recoveryStatus = await readPortalRecoveryStatus(recoveryStatus);
   }
   return { tokens: latestTokens, changedTargets, recoveryStatus };
@@ -1727,6 +1745,7 @@ function delay(ms: number): Promise<void> {
 }
 
 function ActivityPanel({
+  identity,
   settings,
   items,
   referenceData,
@@ -1738,6 +1757,7 @@ function ActivityPanel({
   items: ActivationItem[];
   referenceData?: ReferenceDataCache;
   trackedRequests: TrackedPimRequestStore;
+  identity: ReturnType<typeof getIdentityContext>;
   onTrackedRequestsChange: (store: TrackedPimRequestStore) => void;
   onMutate: (mutator: SettingsMutator, message?: string) => Promise<boolean>;
 }) {
@@ -1757,9 +1777,18 @@ function ActivityPanel({
   const [typeFilter, setTypeFilter] = useState<ActivationItem["type"] | "all">("all");
   const [historyLimit, setHistoryLimit] = useState(settings.preferences.activityHistoryLimit);
   const [browserSyncStatus, setBrowserSyncStatus] = useState<BrowserSyncStatus | null>(null);
-  const [now, setNow] = useState(() => Date.now());
   const [confirmingClear, setConfirmingClear] = useState<"requests" | "history" | "usage" | undefined>();
-  const selectedRequest = trackedRequests.requests.find((request) => request.id === selectedRequestId);
+  const verified = !!identity.principalId && !!identity.tenantId && !identity.mismatch;
+  const scopedRequests = useMemo(() => verified ? trackedRequests.requests.filter((request) =>
+    trackedRequestMatchesTokenIdentity(request, identity)) : [], [trackedRequests.requests, verified, identity.tenantId, identity.principalId]);
+  const now = useRequestClock(scopedRequests);
+  const pendingCount = getPendingTrackedRequestCount({ version: 1, requests: scopedRequests }, now);
+  const scopedRetries = verified ? disableRetries.filter(({ item }) =>
+    item.tenantId?.toLowerCase() === identity.tenantId?.toLowerCase() &&
+    item.principalId.toLowerCase() === identity.principalId?.toLowerCase()) : [];
+  const refreshing = useRef(false);
+  const selectionButton = useRef<HTMLButtonElement | null>(null);
+  const preparing = useRef(false);
   useEffect(() => {
     let disposed = false;
     const reload = () => void loadDeactivationRetries().then((entries) => { if (!disposed) setDisableRetries(entries); }).catch(() => undefined);
@@ -1771,7 +1800,7 @@ function ActivityPanel({
   }, []);
   const filteredRequests = useMemo(() => {
     const term = requestSearch.trim().toLowerCase();
-    return trackedRequests.requests.filter((request) => {
+    return scopedRequests.filter((request) => {
       const status = getEffectiveTrackedRequestStatus(request, now);
       if (!matchesTrackedRequestFilter(status, requestStatusFilter)) return false;
       if (!term) return true;
@@ -1779,10 +1808,47 @@ function ActivityPanel({
       return [request.itemName, request.scopeLabel, request.bundleName, request.justification, request.requestId, trackedRequestStatusLabel(status), source?.name, source?.shortId]
         .some((value) => value?.toLowerCase().includes(term));
     });
-  }, [browserSyncStatus, requestSearch, requestStatusFilter, trackedRequests.requests, now]);
+  }, [browserSyncStatus, requestSearch, requestStatusFilter, scopedRequests, now]);
+  const selectedRequest = filteredRequests.find((request) => request.id === selectedRequestId);
+  const checkable = filteredRequests.filter((request) => isTrackedRequestPending(request, now)
+    || ["statusUnavailable", "unknown"].includes(getEffectiveTrackedRequestStatus(request, now)));
+  const checkCount = Math.min(checkable.length, REQUEST_TRACKING_MAX_DUE_PER_RUN);
+  const related = selectedRequest ? scopedRequests.filter((request) =>
+    trackedRequestIsContinuationOf(selectedRequest, request) || trackedRequestIsContinuationOf(request, selectedRequest)) : [];
+  const profileHistory = useMemo(() => {
+    // Older history records have no principal. Only an exact event in the
+    // verified account's request journal can establish ownership.
+    const owned = new Set<string>();
+    const tenant = identity.tenantId?.toLowerCase();
+    const principal = identity.principalId?.toLowerCase();
+    function index(operationId: string, action: ActivityAction, itemId: string) {
+      const scopedId = `tenant:${tenant}:${getUnscopedActivationItemIdentity(itemId)}`;
+      for (const result of ["success", "failed"] as const) {
+        owned.add(buildActivityHistoryEntryId(operationId, action, scopedId, result));
+      }
+    }
+    for (const request of scopedRequests) {
+      if (request.operationId) index(request.operationId, request.action, request.itemId);
+    }
+    if (verified) for (const operation of requestActivity.operations) {
+      if (operation.tenantId?.toLowerCase() !== tenant || operation.principalId?.toLowerCase() !== principal) continue;
+      for (const item of operation.items || []) {
+        if (item.tenantId?.toLowerCase() === tenant && item.principalId?.toLowerCase() === principal)
+          index(operation.id, operation.action, item.itemId);
+      }
+    }
+    // Project before filtering so search, copy and usage labels cannot reveal
+    // hidden text. Device and timestamp remain useful for sync diagnostics.
+    return settings.activityHistory.map((entry) => {
+      if (verified && entry.tenantId?.toLowerCase() === tenant && owned.has(entry.id)) return entry;
+      const { id, action, result, itemType, requestedAt, completedAt, sourceInstallationId, sourceDeviceName } = entry;
+      return { id, action, result, itemType, requestedAt, completedAt, sourceInstallationId, sourceDeviceName,
+        itemId: "", itemName: "Details hidden" } as typeof entry;
+    });
+  }, [identity.tenantId, identity.principalId, verified, scopedRequests, requestActivity.operations, settings.activityHistory]);
   const filtered = useMemo(() => {
     const term = search.trim().toLowerCase();
-    return settings.activityHistory.filter((entry) => {
+    return profileHistory.filter((entry) => {
       if (actionFilter !== "all" && entry.action !== actionFilter) return false;
       if (resultFilter !== "all" && entry.result !== resultFilter) return false;
       if (typeFilter !== "all" && entry.itemType !== typeFilter) return false;
@@ -1792,8 +1858,9 @@ function ActivityPanel({
         value?.toLowerCase().includes(term)
       );
     });
-  }, [actionFilter, browserSyncStatus, resultFilter, search, settings.activityHistory, typeFilter]);
+  }, [actionFilter, browserSyncStatus, resultFilter, search, profileHistory, typeFilter]);
   const usageEntries = useMemo(() => {
+    if (view !== "usage") return [];
     const itemsById = new Map<string, ActivationItem>();
     for (const item of items) {
       for (const identity of getActivationItemIdentityCandidates(item)) {
@@ -1801,7 +1868,8 @@ function ActivityPanel({
       }
     }
     const historyNamesById = new Map<string, string>();
-    for (const entry of settings.activityHistory) {
+    for (const entry of profileHistory) {
+      if (!entry.itemId) continue;
       const normalizedId = normalizeActivationItemId(entry.itemId);
       if (!historyNamesById.has(normalizedId) && entry.itemName.trim()) {
         historyNamesById.set(normalizedId, entry.itemName);
@@ -1828,51 +1896,49 @@ function ActivityPanel({
         return { id, name, stats };
       })
       .sort((left, right) => left.name.localeCompare(right.name));
-  }, [items, referenceData, settings]);
+  }, [items, profileHistory, referenceData, settings, view]);
 
   useEffect(() => {
     setHistoryLimit(settings.preferences.activityHistoryLimit);
   }, [settings.preferences.activityHistoryLimit]);
 
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 30_000);
-    return () => window.clearInterval(timer);
-  }, []);
-
-  useEffect(() => {
     let active = true;
-    void sendMessage<BrowserSyncStatus>(
+    const readStatus = () => void sendMessage<BrowserSyncStatus>(
       { action: "getBrowserSyncStatus" },
       { timeoutMs: 4_000, timeoutMessage: "Browser sync device lookup timed out." }
-    ).then(async (value) => {
-      let next = sanitizeBrowserSyncStatus(value);
-      if (active && next) setBrowserSyncStatus(next);
-      if (next?.supported && next.enabled) {
-        next = sanitizeBrowserSyncStatus(await sendMessage<BrowserSyncStatus>(
-          { action: "syncBrowserData" },
-          { timeoutMs: 15_000, timeoutMessage: "Browser sync will continue in the background." }
-        ));
-        if (active && next) setBrowserSyncStatus(next);
-      }
+    ).then((value) => {
+      if (active) setBrowserSyncStatus(sanitizeBrowserSyncStatus(value));
     }).catch(() => undefined);
+    const changed = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
+      if (area === "local" && changes[BROWSER_SYNC_LOCAL_STATE_KEY]) readStatus();
+    };
+    readStatus();
+    chrome.storage.onChanged?.addListener(changed);
     return () => {
       active = false;
+      chrome.storage.onChanged?.removeListener(changed);
     };
   }, []);
 
   useEffect(() => {
-    if (selectedRequestId && !trackedRequests.requests.some((request) => request.id === selectedRequestId)) {
-      setSelectedRequestId(undefined);
-    }
-  }, [selectedRequestId, trackedRequests.requests]);
+    if (selectedRequestId && (!selectedRequest || view !== "requests")) setSelectedRequestId(undefined);
+  }, [selectedRequestId, selectedRequest, view]);
+  useEffect(() => {
+    setConfirmingClear(undefined);
+    setRequestError("");
+    setRequestMessage("");
+  }, [view, identity.tenantId, identity.principalId, identity.mismatch]);
 
-  async function refreshRequestStatuses(requestIds?: string[]) {
+  async function refreshRequestStatuses(requestIds: string[]) {
+    if (refreshing.current || !requestIds.length || !verified) return;
+    refreshing.current = true;
     setIsRefreshingRequests(true);
     setRequestMessage("");
     setRequestError("");
     try {
       const nextStore = await sendMessage<TrackedPimRequestStore>(
-        { action: "refreshTrackedRequests", ...(requestIds?.length ? { requestIds } : {}) },
+        { action: "refreshTrackedRequests", requestIds },
         { timeoutMs: 30_000, timeoutMessage: "Microsoft request status refresh timed out. Saved request details remain available." }
       );
       onTrackedRequestsChange(sanitizeTrackedRequestStore(nextStore));
@@ -1880,6 +1946,7 @@ function ActivityPanel({
     } catch (refreshError) {
       setRequestError(refreshError instanceof Error ? refreshError.message : String(refreshError));
     } finally {
+      refreshing.current = false;
       setIsRefreshingRequests(false);
     }
   }
@@ -1916,21 +1983,35 @@ function ActivityPanel({
   async function prepareRequestInPopup(request: TrackedPimRequest, requestMode: "activate" | "deactivate") {
     setRequestError("");
     setRequestMessage("");
-    await savePopupDraft({
-      tab: request.itemType,
-      search: "",
-      sortMode: settings.preferences.defaultSort,
-      sortDirection: settings.preferences.defaultSortDirection,
-      selectedIds: [request.itemId],
-      durationHours: request.durationHours || settings.preferences.defaultDurationHours,
-      justification: request.justification || "",
-      ticketSystem: "",
-      ticketNumber: "",
-      isActivationReviewOpen: true,
-      requestMode,
-      tenantId: request.tenantId,
-      principalId: request.principalId
-    });
+    if (!verified || !trackedRequestMatchesTokenIdentity(request, identity) || preparing.current) return;
+    preparing.current = true;
+    try {
+      const current = await loadPopupDraft();
+      if (current && (current.selectedIds.length || current.justification || current.ticketNumber || current.ticketSystem || current.isActivationReviewOpen)) {
+        if (!window.confirm("The popup has an unfinished request. Replace that draft with this request? Cancel to keep your draft.")) return;
+      }
+      const saved = await savePopupDraftIfUnchanged({
+        tab: request.itemType,
+        search: "",
+        sortMode: settings.preferences.defaultSort,
+        sortDirection: settings.preferences.defaultSortDirection,
+        selectedIds: [request.itemId],
+        durationHours: request.durationHours || settings.preferences.defaultDurationHours,
+        justification: requestMode === "activate" ? request.justification || "" : "",
+        ticketSystem: "",
+        ticketNumber: "",
+        isActivationReviewOpen: true,
+        requestMode,
+        tenantId: request.tenantId,
+        principalId: request.principalId
+      }, current);
+      if (!saved) throw new Error("The popup draft changed. Review it before trying again.");
+    } catch (reason) {
+      setRequestError(sanitizeErrorMessage(reason));
+      return;
+    } finally {
+      preparing.current = false;
+    }
     try {
       if (!chrome.action?.openPopup) {
         throw new Error("Popup opening is not supported by this browser version.");
@@ -1942,6 +2023,7 @@ function ActivityPanel({
   }
 
   async function extendRequest(request: TrackedPimRequest) {
+    if (!verified || !trackedRequestMatchesTokenIdentity(request, identity) || extendingRequestId) return;
     setRequestError("");
     setRequestMessage("");
     setExtendingRequestId(request.id);
@@ -1964,72 +2046,34 @@ function ActivityPanel({
 
   return (
     <section className="panel">
-      <RequestActivity mode="history" operations={requestActivity.operations} tracked={requestActivity.tracked} error={requestActivity.error} onRetry={requestActivity.retry}
-        onDismiss={async (id) => { await sendMessage({ action: "dismissRequestOperations", operationIds: [id] }); await requestActivity.reload(); }} />
-      {disableRetries.length ? <details className="request-activity-card">
-        <summary>Disable retry history ({disableRetries.length})</summary>
-        <ul>{disableRetries.map((entry) => <li key={entry.id}>
-          <strong>{entry.item.displayName}</strong> · {entry.item.scopeLabel} · {entry.state}
-          <p>{entry.detail || `Retry at ${new Date(entry.retryAt).toLocaleString()}`}</p>
-        </li>)}</ul>
-      </details> : null}
       <div className="panel-title-row">
         <div>
-          <h2>Activity & Usage</h2>
+          <h2>Activity</h2>
           <p className="muted">Follow submitted requests, review local history, and inspect role usage counters.</p>
         </div>
-        {view === "requests" ? (
-          <button className="btn danger" disabled={!trackedRequests.requests.length} onClick={() => setConfirmingClear("requests")}>
-            Clear requests
-          </button>
-        ) : view === "history" ? (
-          <button className="btn danger" disabled={!settings.activityHistory.length} onClick={() => setConfirmingClear("history")}>
-            Clear history
-          </button>
-        ) : (
-          <button className="btn danger" disabled={!usageEntries.length} onClick={() => setConfirmingClear("usage")}>
-            Reset counters
-          </button>
-        )}
       </div>
-      {confirmingClear ? (
-        <div className="settings-confirmation danger" role="alertdialog" aria-label={`Confirm ${confirmingClear} clear`}>
-          <span>
-            {confirmingClear === "requests"
-              ? "Remove finished request details? Active and unresolved requests will keep tracking. Microsoft requests are not canceled."
-              : confirmingClear === "history"
-                ? "Clear the local activation and deactivation history?"
-                : "Reset all local activation counters?"}
-          </span>
-          <div className="button-row nowrap">
-            <button
-              className="btn danger"
-              onClick={() => void (confirmingClear === "requests"
-                ? clearRequests()
-                : confirmingClear === "history"
-                  ? onMutate((latest) => ({ ...latest, activityHistory: [] }), "Activity history cleared.").then((saved) => {
-                      if (saved) setConfirmingClear(undefined);
-                    })
-                  : resetUsageCounters())}
-            >
-              Confirm
-            </button>
-            <button className="btn" onClick={() => setConfirmingClear(undefined)}>Cancel</button>
-          </div>
-        </div>
-      ) : null}
-      <div className="segmented-control activity-view-switch" role="tablist" aria-label="Activity view">
-        <button className={view === "requests" ? "active" : ""} role="tab" aria-selected={view === "requests"} onClick={() => setView("requests")}>
+      <div className="segmented-control activity-view-switch" role="tablist" aria-label="Activity view" onKeyDown={(event) => {
+        const tabs = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+        const current = tabs.indexOf(event.target as HTMLButtonElement);
+        if (current < 0 || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+        event.preventDefault();
+        const index = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 :
+          (current + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+        tabs[index].focus();
+        tabs[index].click();
+      }}>
+        <button className={view === "requests" ? "active" : ""} role="tab" id="activity-requests" aria-controls="activity-content" tabIndex={view === "requests" ? 0 : -1} aria-selected={view === "requests"} onClick={() => setView("requests")}>
           Requests
-          {getPendingTrackedRequestCount(trackedRequests) ? <span className="request-count">{getPendingTrackedRequestCount(trackedRequests)}</span> : null}
+          {pendingCount ? <span className="request-count">{pendingCount}</span> : null}
         </button>
-        <button className={view === "history" ? "active" : ""} role="tab" aria-selected={view === "history"} onClick={() => setView("history")}>
+        <button className={view === "history" ? "active" : ""} role="tab" id="activity-history" aria-controls="activity-content" tabIndex={view === "history" ? 0 : -1} aria-selected={view === "history"} onClick={() => setView("history")}>
           History
         </button>
-        <button className={view === "usage" ? "active" : ""} role="tab" aria-selected={view === "usage"} onClick={() => setView("usage")}>
+        <button className={view === "usage" ? "active" : ""} role="tab" id="activity-usage" aria-controls="activity-content" tabIndex={view === "usage" ? 0 : -1} aria-selected={view === "usage"} onClick={() => setView("usage")}>
           Usage
         </button>
       </div>
+      <div role="tabpanel" id="activity-content" aria-labelledby={`activity-${view}`}>
       {view !== "requests" && browserSyncStatus?.supported && browserSyncStatus.enabled && browserSyncStatus.crossDeviceState === "waiting" ? (
         <p className="message settings-inline-message">
           Cross-device delivery is not verified yet, so activity from another computer may be missing. Open Browser Sync for the verification steps.
@@ -2038,7 +2082,7 @@ function ActivityPanel({
       {view === "requests" ? (
         <>
           <div className="toolbar settings-section-gap request-toolbar">
-            <input className="input" value={requestSearch} onChange={(event) => setRequestSearch(event.target.value)} placeholder="Search requests" aria-label="Search requests" />
+            <input className="input" type="search" value={requestSearch} onChange={(event) => setRequestSearch(event.target.value)} placeholder="Search requests" aria-label="Search requests" />
             <select className="select" value={requestStatusFilter} onChange={(event) => setRequestStatusFilter(event.target.value as typeof requestStatusFilter)} aria-label="Filter request status">
               <option value="all">All statuses</option>
               <option value="pending">In progress</option>
@@ -2046,44 +2090,59 @@ function ActivityPanel({
               <option value="attention">Needs attention</option>
               <option value="finished">Finished</option>
             </select>
-            <button className="btn" disabled={isRefreshingRequests || !trackedRequests.requests.length} onClick={() => void refreshRequestStatuses()}>
-              {isRefreshingRequests ? <span className="loading-inline"><span className="spinner" aria-hidden="true" /> Checking...</span> : "Check status"}
+            <button className="btn" disabled={isRefreshingRequests || !checkCount}
+              onClick={() => void refreshRequestStatuses(checkable.slice(0, checkCount).map(({ id }) => id))}>
+              {isRefreshingRequests ? <span className="loading-inline"><span className="spinner" aria-hidden="true" /> Checking...</span>
+                : checkCount ? `Check ${checkCount} pending` : "Check pending"}
             </button>
           </div>
+          {checkable.length > checkCount ? <p className="muted">Checks cover the first {checkCount} matching pending requests. Use the row button for a specific request.</p> : null}
           {requestError ? <p className="message error settings-inline-message" role="alert">{requestError}</p> : null}
           {requestMessage ? <p className="message success settings-inline-message" role="status">{requestMessage}</p> : null}
+          {!verified ? <p className="muted" role="status">Connect a single Microsoft account in Access to view request details.</p> : null}
           <div className={`request-center ${selectedRequest ? "has-details" : ""}`}>
             <div className="request-list" aria-label="Tracked PIM requests">
               {filteredRequests.map((request) => {
                 const status = getEffectiveTrackedRequestStatus(request, now);
                 return (
-                  <button
-                    className={`request-row ${selectedRequestId === request.id ? "selected" : ""}`}
-                    key={request.id}
-                    onClick={() => setSelectedRequestId(request.id)}
-                    aria-expanded={selectedRequestId === request.id}
-                  >
-                    <span className="request-row-main">
-                      <strong>{request.itemName}</strong>
-                      <span className="muted">{request.continuationOfRequestId ? "Extend" : request.action === "activate" ? "Enable" : "Disable"} / {popupTabLabel(request.itemType)}{request.scopeLabel ? ` / ${request.scopeLabel}` : ""}</span>
-                      <ActivitySourceLabel
-                        installationId={request.sourceInstallationId}
-                        savedName={request.sourceDeviceName}
-                        status={browserSyncStatus}
-                      />
-                    </span>
-                    <span className="request-row-side">
-                      <span className={`request-status ${status}`}>{trackedRequestStatusLabel(status)}</span>
-                      <ActivityTimestamp value={request.requestedAt} className="muted" />
-                    </span>
-                  </button>
+                  <div key={request.id} className="workspace-request">
+                    <button
+                      className={`request-row ${selectedRequestId === request.id ? "selected" : ""}`}
+                      onClick={(event) => {
+                        selectionButton.current = event.currentTarget;
+                        setSelectedRequestId((current) => current === request.id ? undefined : request.id);
+                      }}
+                      aria-expanded={selectedRequestId === request.id}
+                    >
+                      <span className="request-row-main">
+                        <strong>{request.itemName}</strong>
+                        <span className="muted"><AccessIcon type={request.itemType} />{request.continuationOfRequestId ? "Extend" : request.action === "activate" ? "Enable" : "Disable"} / {popupTabLabel(request.itemType)}{request.scopeLabel ? ` / ${request.scopeLabel}` : ""}</span>
+                        <ActivitySourceLabel
+                          installationId={request.sourceInstallationId}
+                          savedName={request.sourceDeviceName}
+                          status={browserSyncStatus}
+                        />
+                      </span>
+                      <span className="request-row-side">
+                        <span className={`request-status ${status}`}>{trackedRequestStatusLabel(status)}</span>
+                        <span className="muted">
+                          {status === "scheduled" ? "Starts " : status === "active" && request.activeUntil ? "Ends " : request.nextCheckAt ? "Next check " : "Requested "}
+                          <ActivityTimestamp value={(status === "scheduled" ? request.activeFrom : status === "active" ? request.activeUntil : request.nextCheckAt) || request.requestedAt} />
+                        </span>
+                      </span>
+                    </button>
+                    {!isEndedActivationRequestStatus(status) ? <button className="btn icon-btn" disabled={isRefreshingRequests} title="Check this request"
+                      aria-label={`Check status for ${request.itemName} ${request.scopeLabel || ""}`.trim()}
+                      onClick={() => void refreshRequestStatuses([request.id])}><ResetIcon /></button> : null}
+                  </div>
                 );
               })}
-              {!filteredRequests.length ? <p className="muted request-empty">No tracked requests match the current filters.</p> : null}
+              {verified && !filteredRequests.length ? <p className="muted request-empty">{scopedRequests.length ? "No tracked requests match the current filters." : "No requests yet for this account."}</p> : null}
             </div>
             {selectedRequest ? (
-              <TrackedRequestDetails
+              <TrackedRequestDetails key={selectedRequest.id}
                 request={selectedRequest}
+                related={related}
                 isRefreshing={isRefreshingRequests}
                 isExtending={extendingRequestId === selectedRequest.id}
                 preferredExtensionDurationHours={settings.preferences.defaultExtensionDurationHours}
@@ -2092,24 +2151,37 @@ function ActivityPanel({
                 onOpenPortal={() => openMatchingPortal(selectedRequest)}
                 onPrepare={(mode) => void prepareRequestInPopup(selectedRequest, mode)}
                 onExtend={() => void extendRequest(selectedRequest)}
-                onClose={() => setSelectedRequestId(undefined)}
+                onClose={() => { setSelectedRequestId(undefined); selectionButton.current?.focus(); }}
               />
             ) : null}
           </div>
+          <details className="workspace-disclosure">
+            <summary>Background operations and disable retries</summary>
+            <RequestActivity mode="history" identity={identity} operations={requestActivity.operations} tracked={requestActivity.tracked} error={requestActivity.error} onRetry={requestActivity.retry}
+              onDismiss={async (id) => { await sendMessage({ action: "dismissRequestOperations", operationIds: [id] }); await requestActivity.reload(); }} />
+            {scopedRetries.length ? <details className="request-activity-card">
+              <summary>Disable retry history ({scopedRetries.length})</summary>
+              <ul>{scopedRetries.map((entry) => <li key={entry.id}>
+                <strong>{entry.item.displayName}</strong> · {entry.item.scopeLabel} · {entry.state}
+                <p>{entry.detail || `Retry at ${new Date(entry.retryAt).toLocaleString()}`}</p>
+              </li>)}</ul>
+            </details> : null}
+          </details>
         </>
       ) : view === "history" ? (
         <>
           <div className="settings-subsection settings-section-gap activity-retention-section">
             <h3>History retention</h3>
+            <p className="muted">History covers all accounts in this browser profile, including synced activity. Only requests linked to your verified account show names, notes and errors. Older entries may show a summary only.</p>
             <div className="form-grid compact-preference-fields">
               <div className="field">
-                <label>Activity history limit</label>
+                <label htmlFor="history-limit">Activity history limit</label>
                 <input
                   className="input"
                   type="number"
                   min="10"
                   max="200"
-                  value={historyLimit}
+                  id="history-limit" value={historyLimit}
                   aria-invalid={!Number.isInteger(historyLimit) || historyLimit < 10 || historyLimit > 200}
                   onChange={(event) => setHistoryLimit(Number(event.target.value))}
                   onBlur={() => void saveHistoryLimit()}
@@ -2167,7 +2239,7 @@ function ActivityPanel({
                 </div>
               </article>
             ))}
-            {!filtered.length ? <p className="muted">No activity matches the current filters.</p> : null}
+            {!filtered.length ? <p className="muted">{settings.activityHistory.length ? "No activity matches the current filters." : "No local activity recorded yet."}</p> : null}
           </div>
         </>
       ) : (
@@ -2207,12 +2279,55 @@ function ActivityPanel({
           {!usageEntries.length ? <p className="muted">No local usage counters recorded.</p> : null}
         </div>
       )}
+      </div>
+      <div className="workspace-activity-cleanup">
+        {view === "requests" ? (
+          <button className="btn danger" disabled={!trackedRequests.requests.length} onClick={() => setConfirmingClear("requests")}>
+            Clear requests
+          </button>
+        ) : view === "history" ? (
+          <button className="btn danger" disabled={!settings.activityHistory.length} onClick={() => setConfirmingClear("history")}>
+            Clear history
+          </button>
+        ) : (
+          <button className="btn danger" disabled={!usageEntries.length} onClick={() => setConfirmingClear("usage")}>
+            Reset counters
+          </button>
+        )}
+      </div>
+      {confirmingClear ? (
+        <div className="settings-confirmation danger" role="alertdialog" aria-label={`Confirm ${confirmingClear} clear`}>
+          <span>
+            {confirmingClear === "requests"
+              ? "Remove finished request details for all accounts on this installation? Active and unresolved requests will keep tracking. Microsoft requests are not canceled."
+              : confirmingClear === "history"
+                ? "Clear the local activation and deactivation history?"
+                : "Reset all local activation counters?"}
+          </span>
+          <div className="button-row nowrap">
+            <button
+              className="btn danger"
+              onClick={() => void (confirmingClear === "requests"
+                ? clearRequests()
+                : confirmingClear === "history"
+                  ? onMutate((latest) => ({ ...latest, activityHistory: [] }), "Activity history cleared.").then((saved) => {
+                      if (saved) setConfirmingClear(undefined);
+                    })
+                  : resetUsageCounters())}
+            >
+              Confirm
+            </button>
+            <button className="btn" onClick={() => setConfirmingClear(undefined)}>Cancel</button>
+          </div>
+        </div>
+      ) : null}
     </section>
   );
 }
 
 function TrackedRequestDetails({
   request,
+  related,
   isRefreshing,
   isExtending,
   preferredExtensionDurationHours,
@@ -2224,6 +2339,7 @@ function TrackedRequestDetails({
   onClose
 }: {
   request: TrackedPimRequest;
+  related: TrackedPimRequest[];
   isRefreshing: boolean;
   isExtending: boolean;
   preferredExtensionDurationHours: number;
@@ -2235,7 +2351,18 @@ function TrackedRequestDetails({
   onClose: () => void;
 }) {
   const status = getEffectiveTrackedRequestStatus(request);
-  const canRetry = ["denied", "failed", "canceled", "statusUnavailable"].includes(status);
+  const canRetry = ["denied", "failed", "canceled"].includes(status);
+  const events = [
+    { label: "Request submitted", at: request.requestedAt },
+    { label: "Last checked", at: request.lastCheckedAt },
+    { label: "Completed", at: request.completedAt },
+    { label: "Scheduled start", at: status === "scheduled" ? request.activeFrom : undefined },
+    { label: "Next check", at: request.nextCheckAt },
+    ...related.map((entry) => ({
+      label: `${trackedRequestIsContinuationOf(request, entry) ? "Original request" : "Extension request"} · ${trackedRequestStatusLabel(getEffectiveTrackedRequestStatus(entry))}`,
+      at: entry.requestedAt
+    }))
+  ].filter((entry) => entry.at).sort((a, b) => Date.parse(a.at!) - Date.parse(b.at!));
   const canPrepareDisable = request.action === "activate" && status === "active";
   let extensionDurationHours: number | undefined;
   if (canPrepareDisable) {
@@ -2246,22 +2373,27 @@ function TrackedRequestDetails({
     }
   }
   return (
-    <aside className="request-details" aria-label={`${request.itemName} request details`}>
+    <aside className="request-details" onKeyDown={(event) => { if (event.key === "Escape") onClose(); }} aria-label={`${request.itemName} request details`}>
       <div className="panel-title-row compact">
         <div>
           <span className={`request-status ${status}`}>{trackedRequestStatusLabel(status)}</span>
           <h3>{request.itemName}</h3>
-          <p className="muted">{request.continuationOfRequestId ? "Extension request" : request.action === "activate" ? "Enable request" : "Disable request"} / {popupTabLabel(request.itemType)}</p>
+          <p className="muted"><AccessIcon type={request.itemType} />{request.continuationOfRequestId ? "Extension request" : request.action === "activate" ? "Enable request" : "Disable request"} / {popupTabLabel(request.itemType)}</p>
         </div>
-        <button className="icon-btn request-details-close" onClick={onClose} title="Close request details" aria-label="Close request details">×</button>
+        <button autoFocus className="btn icon-btn request-details-close" onClick={onClose} title="Close request details" aria-label="Close request details">×</button>
       </div>
+      {request.activeFrom || request.activeUntil ? <div className="workspace-window">
+        <h4>Access window</h4>
+        <p>{request.activeFrom ? <ActivityTimestamp value={request.activeFrom} /> : "Start not confirmed"} – {request.activeUntil ? <ActivityTimestamp value={request.activeUntil} /> : "End not confirmed"}</p>
+        <span className="muted">{Intl.DateTimeFormat().resolvedOptions().timeZone}</span>
+      </div> : null}
+      <h4>Timeline</h4>
+      <ol className="workspace-timeline">
+        {events.map(({ label, at }, index) => <li key={index}>{label} <ActivityTimestamp value={at} /></li>)}
+      </ol>
       <dl className="request-detail-grid">
-        <div><dt>Requested</dt><dd><ActivityTimestamp value={request.requestedAt} /></dd></div>
-        <div><dt>Last checked</dt><dd><ActivityTimestamp value={request.lastCheckedAt || request.updatedAt} /></dd></div>
         {request.scopeLabel ? <div><dt>Scope</dt><dd>{request.scopeLabel}</dd></div> : null}
         {request.durationHours ? <div><dt>Duration</dt><dd>{formatExtensionDuration(request.durationHours)}</dd></div> : null}
-        {request.activeFrom ? <div><dt>Starts</dt><dd><ActivityTimestamp value={request.activeFrom} /></dd></div> : null}
-        {request.activeUntil ? <div><dt>Active until</dt><dd><ActivityTimestamp value={request.activeUntil} /></dd></div> : null}
         {request.continuationOfRequestId ? <div className="request-detail-wide"><dt>Continuation of</dt><dd className="monospace wrap-anywhere">{request.continuationOfRequestId}</dd></div> : null}
         {request.extensionAttemptState ? <div><dt>Extension</dt><dd>{request.extensionAttemptState === "queued" ? "Queued" : request.extensionAttemptState === "uncertain" ? "Outcome unknown" : "Submitting"}</dd></div> : null}
         {request.bundleName ? <div><dt>Bundle</dt><dd>{request.bundleName}</dd></div> : null}
@@ -2277,16 +2409,19 @@ function TrackedRequestDetails({
         {request.justification ? (
           <div className="request-detail-wide">
             <dt>Justification</dt>
-            <dd className="request-justification-value">
-              <span>{request.justification}</span>
-              <CopyTextButton text={request.justification} label="justification" />
-            </dd>
+            <dd><details>
+              <summary>Show justification</summary>
+              <div className="request-justification-value">
+                <span>{request.justification}</span>
+                <CopyTextButton text={request.justification} label="justification" />
+              </div>
+            </details></dd>
           </div>
         ) : null}
       </dl>
       {request.lastError ? <p className="message error settings-inline-message">{request.lastError}</p> : null}
       <div className="button-row request-detail-actions">
-        <button className="btn" onClick={onRefresh} disabled={isRefreshing}>Check status</button>
+        {!isEndedActivationRequestStatus(status) ? <button className="btn" onClick={onRefresh} disabled={isRefreshing}>Check status</button> : null}
         <button className="btn" onClick={onOpenPortal}>Open Microsoft PIM</button>
         {extensionDurationHours ? (
           <button className="btn primary" onClick={onExtend} disabled={isExtending}>
@@ -2407,11 +2542,11 @@ function matchesTrackedRequestFilter(
   if (filter === "all") return true;
   if (filter === "pending") return status === "submitted" || status === "pendingApproval" || status === "provisioning" || status === "scheduled";
   if (filter === "active") return status === "active";
-  if (filter === "attention") return status === "denied" || status === "failed" || status === "canceled" || status === "statusUnavailable";
+  if (filter === "attention") return status === "unknown" || status === "denied" || status === "failed" || status === "canceled" || status === "statusUnavailable";
   return status === "completed" || status === "expired";
 }
 
-function BrowserSyncPanel({ settings }: { settings: QuickPimSettings }) {
+function BrowserSyncPanel({ settings, onBackup }: { settings: QuickPimSettings; onBackup: () => void }) {
   const [status, setStatus] = useState<BrowserSyncStatus | null>(null);
   const [deviceName, setDeviceName] = useState("");
   const [isBusy, setIsBusy] = useState(false);
@@ -2453,17 +2588,12 @@ function BrowserSyncPanel({ settings }: { settings: QuickPimSettings }) {
     return true;
   }
 
-  async function loadStatus(synchronize = false): Promise<BrowserSyncStatus | null> {
+  async function readStatus(): Promise<BrowserSyncStatus | null> {
     const requestId = ++nextStatusRequestId.current;
     try {
       const next = sanitizeBrowserSyncStatus(await sendMessage<BrowserSyncStatus>(
-        { action: synchronize ? "syncBrowserData" : "getBrowserSyncStatus" },
-        {
-          timeoutMs: synchronize ? 15_000 : 4_000,
-          timeoutMessage: synchronize
-            ? "Browser sync will continue in the background."
-            : "Browser sync status check timed out."
-        }
+        { action: "getBrowserSyncStatus" },
+        { timeoutMs: 4_000, timeoutMessage: "Browser sync status check timed out." }
       ));
       if (!next) throw new Error("Browser sync returned an invalid status. Retry the check.");
       const applied = applyStatus(next, requestId);
@@ -2479,14 +2609,26 @@ function BrowserSyncPanel({ settings }: { settings: QuickPimSettings }) {
     }
   }
 
+  const reading = useRef(false);
+  const readAgain = useRef(false);
+  async function loadStatus() {
+    if (reading.current) {
+      readAgain.current = true;
+      return;
+    }
+    reading.current = true;
+    try {
+      do {
+        readAgain.current = false;
+        await readStatus();
+      } while (readAgain.current && isMounted.current);
+    } finally {
+      reading.current = false;
+    }
+  }
+
   useEffect(() => {
-    let active = true;
-    void loadStatus().then((next) => {
-      if (active && next?.supported && next.enabled) void loadStatus(true);
-    });
-    return () => {
-      active = false;
-    };
+    void loadStatus();
   }, []);
 
   useEffect(() => {
@@ -2667,6 +2809,7 @@ function BrowserSyncPanel({ settings }: { settings: QuickPimSettings }) {
         <div className="settings-subsection sync-limitation-card">
           <h3>Native sync is unavailable for this installation</h3>
           <p>{status.reason}</p>
+          <button className="btn primary" onClick={onBackup}>Open Backup &amp; Restore</button>
           <p className="muted">Detected: {status.browserLabel} / {status.sourceLabel}.</p>
           {showBothStoreOptions ? <p className="muted">For native sync, use the matching official QuickPIM++ edition in Google Chrome or Microsoft Edge. Otherwise, use Backup &amp; Restore.</p> : null}
           <div className="button-row">
@@ -2834,7 +2977,7 @@ function BrowserSyncPanel({ settings }: { settings: QuickPimSettings }) {
           <div className="settings-subsection sync-data-scope">
             <h3>What syncs</h3>
             <div className="sync-scope-grid">
-              <div><strong>Included</strong><p>Popup and activation preferences, enabled tabs, aliases, favorites, saved and recent justifications, bundles, usage counters, and recent activity history.</p></div>
+              <div><strong>Included</strong><p>Popup and activation preferences, enabled sources, aliases, favorites, saved and recent justifications, bundles, usage counters, and recent activity history.</p></div>
               <div><strong>Always local</strong><p>Microsoft tokens, API caches, learned names, popup drafts, in-progress requests, tracked request reminders, and notification permission.</p></div>
             </div>
             <p className="muted">Chrome Sync and Microsoft Edge Sync are separate services. Use Backup &amp; Restore when moving data between Chrome and Edge.</p>
@@ -2958,12 +3101,28 @@ function DiagnosticsPanel({
   const [notificationPermissionGranted, setNotificationPermissionGranted] = useState<boolean | null>(null);
   const [portalScanDiagnostic, setPortalScanDiagnostic] = useState<PortalTokenScanDiagnostic | null>(null);
   const identity = getIdentityContext(tokenStatus);
+  const [diagnosticRun, setDiagnosticRun] = useState(0);
+  const [distributionFailed, setDistributionFailed] = useState(false);
+  const [syncFailed, setSyncFailed] = useState(false);
   useEffect(() => {
-    void getExtensionDistributionInfo().then(setDistributionInfo).catch(() => setDistributionInfo(null));
+    let disposed = false;
+    setDistributionFailed(false);
+    setSyncFailed(false);
+    void getExtensionDistributionInfo()
+      .then((value) => { if (!disposed) setDistributionInfo(value); })
+      .catch(() => { if (!disposed) setDistributionFailed(true); });
     void sendMessage<BrowserSyncStatus>(
       { action: "getBrowserSyncStatus" },
       { timeoutMs: 4_000, timeoutMessage: "Browser sync status check timed out." }
-    ).then((value) => setBrowserSyncStatus(sanitizeBrowserSyncStatus(value))).catch(() => setBrowserSyncStatus(null));
+    ).then((value) => {
+      if (disposed) return;
+      const status = sanitizeBrowserSyncStatus(value);
+      setBrowserSyncStatus(status);
+      setSyncFailed(!status);
+    }).catch(() => { if (!disposed) setSyncFailed(true); });
+    return () => { disposed = true; };
+  }, [diagnosticRun]);
+  useEffect(() => {
     const refreshPortalScanDiagnostic = () => {
       void loadPortalTokenScanDiagnostic()
         .then((value) => setPortalScanDiagnostic(value || null))
@@ -3087,10 +3246,11 @@ function DiagnosticsPanel({
       <div className="permission-detail-grid settings-section-gap">
         <div>
           <strong>Installation</strong>
+          {distributionFailed || syncFailed ? <button className="workspace-link" onClick={() => setDiagnosticRun((value) => value + 1)}>Retry diagnostics</button> : null}
           <p>
             {distributionInfo
               ? `${browserFamilyLabel(distributionInfo.browser)} / ${distributionLabel(distributionInfo.distribution)}`
-              : "Checking browser and Store source..."}
+              : distributionFailed ? "Installation source unavailable." : "Checking browser and Store source..."}
           </p>
           {distributionInfo?.blockedInEdge ? (
             <p className="diagnostic-warning">Unsupported combination: install the Microsoft Edge Add-ons edition.</p>
@@ -3115,7 +3275,7 @@ function DiagnosticsPanel({
             ? browserSyncStatus.supported
               ? browserSyncStatus.enabled ? `Enabled via ${browserSyncStatus.ecosystemLabel || "browser sync"}` : "Available but disabled on this installation"
               : `Limited: ${browserSyncStatus.sourceLabel}`
-            : "Checking sync capability..."}</p>
+            : syncFailed ? "Sync status unavailable." : "Checking sync capability..."}</p>
           {browserSyncStatus?.installationId ? (
             <p title={browserSyncStatus.installationId}>
               Source ID: {formatBrowserSyncInstallationId(browserSyncStatus.installationId)}
@@ -3153,8 +3313,12 @@ function DiagnosticsPanel({
           ) : null}
         </div>
       </div>
-      <div className="activity-list">
-        {diagnostics.map((diagnostic, index) => (
+      {buildAccessCapabilityItems(tokenStatus, dataCache, getEnabledRoleFeatures(settings)).map((source) => (
+        <div className="activity-list" key={source.target}>
+          <h3>{source.label}</h3>
+          <p>{source.detail}</p>
+          {source.status !== "ready" ? <p>{source.recommendedAction} <a href="#role-access">Review access</a></p> : null}
+        {diagnostics.filter((diagnostic) => diagnostic.target === source.target).map((diagnostic, index) => (
           <article className={`activity-row ${diagnostic.success ? "success" : "failed"}`} key={`${diagnostic.target}:${diagnostic.checkedAt}:${index}`}>
             <div>
               <strong>{popupTabLabel(diagnostic.target)}</strong>
@@ -3169,8 +3333,9 @@ function DiagnosticsPanel({
             </div>
           </article>
         ))}
-        {!diagnostics.length ? <p className="muted">No diagnostics recorded yet.</p> : null}
-      </div>
+        </div>
+      ))}
+      {!diagnostics.length ? <p className="muted">No diagnostics recorded yet.</p> : null}
     </section>
   );
 }
@@ -3190,6 +3355,8 @@ function AliasesPanel({
 }) {
   const [itemId, setItemId] = useState("");
   const [alias, setAlias] = useState("");
+  const [aliasSearch, setAliasSearch] = useState("");
+  const aliasLimit = Object.keys(settings.aliasesByItemId).length >= MAX_ALIASES && !Object.hasOwn(settings.aliasesByItemId, itemId);
   const selectedAliasItemRef = useRef(itemId);
   selectedAliasItemRef.current = itemId;
   const selectedItem = items.find((item) => activationItemMatchesIdentity(item, itemId));
@@ -3197,11 +3364,14 @@ function AliasesPanel({
     const compareRawItems = (left: ActivationItem, right: ActivationItem) =>
       left.sourceName.localeCompare(right.sourceName, undefined, { sensitivity: "base" })
       || getScopeLabel(left, referenceData).localeCompare(getScopeLabel(right, referenceData), undefined, { sensitivity: "base" });
+    const term = aliasSearch.trim().toLowerCase();
+    const matches = term ? items.filter((item) => [item.sourceName, item.displayName, getScopeLabel(item, referenceData)]
+      .some((value) => value.toLowerCase().includes(term))) : items;
     return {
-      roles: items.filter((item) => item.type !== "pimGroup").sort(compareRawItems),
-      groups: items.filter((item) => item.type === "pimGroup").sort(compareRawItems)
+      roles: matches.filter((item) => item.type !== "pimGroup").sort(compareRawItems),
+      groups: matches.filter((item) => item.type === "pimGroup").sort(compareRawItems)
     };
-  }, [items, referenceData]);
+  }, [items, referenceData, aliasSearch]);
   const learnedNameCount = referenceData
     ? Object.keys(referenceData.directoryRoleDefinitions).length
       + Object.keys(referenceData.pimGroups).length
@@ -3216,13 +3386,7 @@ function AliasesPanel({
     const submittedItemId = itemId;
     const itemIdentity = getActivationItemIdentity(selectedItem);
     const nextAlias = alias.trim();
-    if (await onMutate((latest) => ({
-      ...latest,
-      aliasesByItemId: {
-        ...latest.aliasesByItemId,
-        [itemIdentity]: nextAlias
-      }
-    }))) {
+    if (await onMutate((latest) => setAliasValue(latest, itemIdentity, nextAlias))) {
       if (selectedAliasItemRef.current === submittedItemId) setAlias((current) => current.trim() === nextAlias ? "" : current);
     }
   }
@@ -3241,10 +3405,17 @@ function AliasesPanel({
       <p className="muted">Override API and learned display names without changing the Microsoft role or group.</p>
       <div className="settings-subsection settings-section-gap">
         <h3>Add an alias</h3>
+        <input type="search" className="input" aria-label="Search names and aliases" placeholder="Search name, alias or scope"
+          value={aliasSearch} onChange={(event) => { setAliasSearch(event.target.value); setItemId(""); }} />
+        {aliasLimit ? <p role="status">Limit of {MAX_ALIASES} aliases reached. Select a saved alias to edit it.</p> : null}
+        {!items.length ? <p className="muted">No eligible items cached. <a href="#role-access">Check access</a></p> : null}
         <div className="form-grid">
           <div className="field">
             <label>Role or group</label>
-            <select className="select" value={itemId} onChange={(event) => setItemId(event.target.value)} aria-label="Role or group">
+            <select className="select" value={itemId} onChange={(event) => {
+              setItemId(event.target.value);
+              setAlias(settings.aliasesByItemId[event.target.value] || "");
+            }} aria-label="Role or group">
               <option value="">Choose an eligible item</option>
               {aliasPickerGroups.roles.length ? (
                 <optgroup label="Roles">
@@ -3268,11 +3439,11 @@ function AliasesPanel({
           </div>
           <div className="field">
             <label>Alias</label>
-            <input className="input" value={alias} onChange={(event) => setAlias(event.target.value)} placeholder="Display name" />
+            <input className="input" aria-label="Alias" maxLength={MAX_ALIAS_LENGTH} value={alias} onChange={(event) => setAlias(event.target.value)} placeholder="Display name" />
           </div>
         </div>
         <div className="button-row settings-form-actions">
-          <button className="btn primary" onClick={() => void saveAlias()} disabled={!itemId || !alias.trim()}>
+          <button className="btn primary" onClick={() => void saveAlias()} disabled={!selectedItem || !alias.trim() || aliasLimit}>
             Save alias
           </button>
         </div>
@@ -3296,7 +3467,8 @@ function AliasesPanel({
             <div className="alias-row" key={id}>
               <div>
                 <strong>{value}</strong>
-                <p className="muted">{items.find((item) => activationItemMatchesIdentity(item, id))?.sourceName || id}</p>
+                <p className="muted">{items.filter((item) => activationItemMatchesIdentity(item, id))
+                  .map((item) => [item.sourceName, getScopeLabel(item, referenceData)].join(" · ")).join(", ") || id}</p>
               </div>
               <button className="btn danger" onClick={() => void removeAlias(id)}>
                 Remove
@@ -3320,6 +3492,9 @@ function JustificationsPanel({
 }) {
   const [value, setValue] = useState("");
   const [validationWarning, setValidationWarning] = useState("");
+  const [editing, setEditing] = useState<string>();
+  const reasonRef = useRef<HTMLInputElement>(null);
+  const reasonLimit = !editing && settings.savedJustifications.length >= MAX_SAVED_JUSTIFICATIONS;
   const [recentLimit, setRecentLimit] = useState(settings.preferences.recentJustificationLimit);
   const [confirmRestore, setConfirmRestore] = useState(false);
 
@@ -3356,13 +3531,8 @@ function JustificationsPanel({
       return;
     }
     setValidationWarning("");
-    if (await onMutate((latest) => {
-      const exists = latest.savedJustifications.some((item) => item.toLowerCase() === trimmed.toLowerCase());
-      return {
-        ...latest,
-        savedJustifications: exists ? latest.savedJustifications : [trimmed, ...latest.savedJustifications]
-      };
-    })) {
+    if (await onMutate((latest) => saveReason(latest, trimmed, editing))) {
+      setEditing(undefined);
       setValue((current) => current.trim() === trimmed ? "" : current);
     }
   }
@@ -3417,13 +3587,13 @@ function JustificationsPanel({
         <h3>Recent history</h3>
         <div className="form-grid compact-preference-fields">
           <div className="field">
-            <label>Recent justification history limit</label>
+            <label htmlFor="recent-limit">Recent justification history limit</label>
             <input
               className="input"
               type="number"
               min="1"
               max="20"
-              value={recentLimit}
+              id="recent-limit" value={recentLimit}
               aria-invalid={!Number.isInteger(recentLimit) || recentLimit < 1 || recentLimit > 20}
               onChange={(event) => setRecentLimit(Number(event.target.value))}
               onBlur={() => void saveRecentLimit()}
@@ -3433,7 +3603,8 @@ function JustificationsPanel({
         </div>
       </div>
       <div className="settings-subsection">
-        <h3>Add a saved justification</h3>
+        <h3>{editing ? "Edit justification" : "Add a saved justification"}</h3>
+        {reasonLimit ? <p role="status">Limit of {MAX_SAVED_JUSTIFICATIONS} saved reasons reached. Edit or remove an existing reason.</p> : null}
       <div className="form-row">
         <input
           className="input"
@@ -3443,11 +3614,18 @@ function JustificationsPanel({
             setValue(event.target.value);
             if (validationWarning) setValidationWarning("");
           }}
+          ref={reasonRef}
+          aria-label="Reusable justification"
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && !event.nativeEvent.isComposing && !reasonLimit) void add();
+            if (event.key === "Escape") { setValue(""); setEditing(undefined); setValidationWarning(""); }
+          }}
           placeholder="Reusable justification"
         />
-        <button className="btn primary" onClick={() => void add()} disabled={!value.trim()}>
-          Add
+        <button className="btn primary" onClick={() => void add()} disabled={!value.trim() || reasonLimit}>
+          {editing ? "Save changes" : "Add"}
         </button>
+        {editing ? <button className="btn" onClick={() => { setEditing(undefined); setValue(""); setValidationWarning(""); }}>Cancel</button> : null}
       </div>
       {validationWarning ? <p className="field-warning settings-field-gap">{validationWarning}</p> : null}
       </div>
@@ -3476,7 +3654,10 @@ function JustificationsPanel({
                 >
                   <MoveIcon direction="down" />
                 </button>
-                <button className="btn danger" onClick={() => void removeSaved(item)}>
+                <button className="btn" aria-label={`Edit ${item}`} onClick={() => {
+                  setEditing(item); setValue(item); setValidationWarning(""); reasonRef.current?.focus();
+                }}>Edit</button>
+                <button className="btn danger" disabled={editing === item} onClick={() => void removeSaved(item)}>
                   Remove
                 </button>
               </div>
@@ -3489,6 +3670,9 @@ function JustificationsPanel({
           {settings.recentJustifications.map((item) => (
             <div className="settings-row recent-justification-row" key={item}>
               <span>{item}</span>
+              <button className="workspace-link" onClick={() => {
+                setEditing(undefined); setValue(item); setValidationWarning(""); reasonRef.current?.focus();
+              }}>Use</button>
               <CopyTextButton text={item} label="recent justification" />
             </div>
           ))}
@@ -3532,6 +3716,13 @@ function BundlesPanel({
   const [editingBundleId, setEditingBundleId] = useState<string | undefined>();
   const [draftMode, setDraftMode] = useState<"create" | "edit" | "duplicate">("create");
   const [draftSourceName, setDraftSourceName] = useState("");
+  const [original, setOriginal] = useState<QuickPimBundle>();
+  const [bundleSearch, setBundleSearch] = useState("");
+  const [selectedOnly, setSelectedOnly] = useState(false);
+  const [savingBundle, setSavingBundle] = useState(false);
+  const bundleLimit = !editingBundleId && settings.bundles.length >= MAX_BUNDLES;
+  const itemLimit = selectedItemIds.size >= MAX_BUNDLE_ITEMS;
+  const editorRef = useRef<HTMLInputElement>(null);
   const [validationWarning, setValidationWarning] = useState("");
   const sortedItems = useMemo(
     () => [...items].sort((a, b) => getDisplayName(a, settings, referenceData).localeCompare(getDisplayName(b, settings, referenceData))),
@@ -3553,6 +3744,13 @@ function BundlesPanel({
     [items, selectedItemIds]
   );
   const durationOptions = useMemo(() => getDurationOptions(selectedItems), [selectedItems]);
+  const unavailable = [...selectedItemIds].filter((id) => !canonicalBundleItemIds.has(normalizeActivationItemId(id)));
+  const visibleItems = useMemo(() => {
+    const term = bundleSearch.trim().toLowerCase();
+    return sortedItems.filter((item) => (!selectedOnly || selectedItemIds.has(getActivationItemIdentity(item)))
+      && (!term || [item.displayName, item.sourceName, item.scopeLabel, popupTabLabel(item.type)]
+        .some((value) => value.toLowerCase().includes(term))));
+  }, [sortedItems, selectedOnly, selectedItemIds, bundleSearch]);
 
   useEffect(() => {
     if (durationOptions.length) {
@@ -3561,14 +3759,14 @@ function BundlesPanel({
   }, [durationOptions, selectedItems]);
 
   async function saveBundle() {
-    if (!name.trim() || !selectedItemIds.size) return;
+    if (!name.trim() || !selectedItemIds.size || savingBundle || bundleLimit) return;
     const genericJustificationWarning = getGenericJustificationWarning(justification);
     if (genericJustificationWarning) {
       setValidationWarning(genericJustificationWarning);
       return;
     }
     setValidationWarning("");
-    const effectiveDuration = coerceDurationForItems(durationHours, selectedItems);
+    const effectiveDuration = selectedItems.length ? coerceDurationForItems(durationHours, selectedItems) : durationHours;
     const bundle: QuickPimBundle = {
       id: editingBundleId || createBundleId(name),
       name: name.trim(),
@@ -3576,13 +3774,11 @@ function BundlesPanel({
       defaultDurationHours: effectiveDuration,
       defaultJustification: justification.trim() || undefined
     };
-    if (await onMutate((latest) => ({
-      ...latest,
-      bundles: editingBundleId
-        ? latest.bundles.map((item) => (item.id === editingBundleId ? bundle : item))
-        : [bundle, ...latest.bundles.filter((item) => item.id !== bundle.id)]
-    }))) {
-      resetDraft();
+    setSavingBundle(true);
+    try {
+      if (await onMutate((latest) => saveBundleDraft(latest, bundle, original))) resetDraft();
+    } finally {
+      setSavingBundle(false);
     }
   }
 
@@ -3600,12 +3796,13 @@ function BundlesPanel({
     setSelectedItemIds((current) => {
       const next = new Set(current);
       if (next.has(itemId)) next.delete(itemId);
-      else next.add(itemId);
+      else if (next.size < MAX_BUNDLE_ITEMS) next.add(itemId);
       return next;
     });
   }
 
   function editBundle(bundle: QuickPimBundle) {
+    setOriginal(bundle);
     loadBundleDraft(bundle, bundle.name);
     setEditingBundleId(bundle.id);
     setDraftMode("edit");
@@ -3613,6 +3810,7 @@ function BundlesPanel({
   }
 
   function duplicateBundle(bundle: QuickPimBundle) {
+    setOriginal(undefined);
     loadBundleDraft(bundle, getDuplicateBundleName(bundle.name, settings.bundles.map((item) => item.name)));
     setEditingBundleId(undefined);
     setDraftMode("duplicate");
@@ -3620,7 +3818,10 @@ function BundlesPanel({
   }
 
   function loadBundleDraft(bundle: QuickPimBundle, nextName: string) {
-    setName(nextName);
+    setName(nextName.slice(0, MAX_BUNDLE_NAME_LENGTH));
+    setSelectedOnly(false);
+    setBundleSearch("");
+    editorRef.current?.focus();
     setSelectedItemIds(new Set(bundle.itemIds.map((itemId) => (
       canonicalBundleItemIds.get(normalizeActivationItemId(itemId)) || itemId
     ))));
@@ -3636,6 +3837,9 @@ function BundlesPanel({
     setEditingBundleId(undefined);
     setDraftMode("create");
     setDraftSourceName("");
+    setOriginal(undefined);
+    setBundleSearch("");
+    setSelectedOnly(false);
     setValidationWarning("");
   }
 
@@ -3643,76 +3847,7 @@ function BundlesPanel({
     <section className="panel">
       <h2>Bundles</h2>
       <p className="muted">Create reusable activation selections with policy-aware duration and an optional default justification.</p>
-      {draftMode === "edit" ? <p className="muted">Editing {draftSourceName}</p> : null}
-      {draftMode === "duplicate" ? <p className="muted">Duplicating {draftSourceName}</p> : null}
-      <div className="form-grid">
-        <div className="field">
-          <label>Name</label>
-          <input className="input" value={name} onChange={(event) => setName(event.target.value)} placeholder="Daily operations" />
-        </div>
-        <div className="field">
-          <label>Duration</label>
-          <select
-            className="select"
-            value={String(durationOptions.some((option) => option.value === durationHours) ? durationHours : durationOptions[0]?.value || durationHours)}
-            onChange={(event) => setDurationHours(Number(event.target.value))}
-            disabled={!durationOptions.length}
-            aria-label="Bundle duration"
-          >
-            {durationOptions.length ? (
-              durationOptions.map((option) => (
-                <option key={option.value} value={option.value}>
-                  {option.label}
-                </option>
-              ))
-            ) : (
-              <option value={durationHours}>Select roles first</option>
-            )}
-          </select>
-        </div>
-      </div>
-      <div className="field settings-field-gap">
-        <label>Justification</label>
-        <textarea
-          className="textarea justification-textarea"
-          rows={2}
-          maxLength={MAX_USER_JUSTIFICATION_LENGTH}
-          value={justification}
-          onChange={(event) => {
-            setJustification(event.target.value);
-            if (validationWarning) setValidationWarning("");
-          }}
-          placeholder="Optional default"
-          aria-label="Bundle default justification"
-        />
-      </div>
-      {validationWarning ? <p className="message error settings-inline-message">{validationWarning}</p> : null}
-      <div className="checkbox-grid settings-section-gap">
-        {sortedItems.map((item) => {
-          const itemIdentity = getActivationItemIdentity(item);
-          return (
-          <label className="checkbox-option" key={itemIdentity}>
-            <input type="checkbox" checked={selectedItemIds.has(itemIdentity)} onChange={() => toggle(itemIdentity)} />
-            <span>
-              <strong>{getDisplayName(item, settings, referenceData)}</strong>
-              <br />
-              <span className="muted">{getScopeLabel(item, referenceData)}</span>
-            </span>
-          </label>
-          );
-        })}
-      </div>
-      <div className="button-row settings-form-actions">
-        <button className="btn primary" onClick={() => void saveBundle()} disabled={!name.trim() || !selectedItemIds.size}>
-          {draftMode === "edit" ? "Save changes" : "Save bundle"}
-        </button>
-        {draftMode !== "create" ? (
-          <button className="btn" onClick={resetDraft}>
-            Cancel
-          </button>
-        ) : null}
-      </div>
-      <div className="panel">
+      <div className="settings-subsection workspace-bundles">
         <h3>Saved bundles</h3>
         {settings.bundles.map((bundle) => (
           <div className="alias-row" key={bundle.id}>
@@ -3724,13 +3859,13 @@ function BundlesPanel({
               </p>
             </div>
             <div className="button-row nowrap">
-              <button className="btn" onClick={() => editBundle(bundle)}>
+              <button className="btn" disabled={savingBundle} onClick={() => editBundle(bundle)}>
                 Edit
               </button>
-              <button className="btn" onClick={() => duplicateBundle(bundle)}>
+              <button className="btn" disabled={savingBundle || settings.bundles.length >= MAX_BUNDLES} onClick={() => duplicateBundle(bundle)}>
                 Duplicate
               </button>
-              <button className="btn danger" onClick={() => void removeBundle(bundle.id)}>
+              <button className="btn danger" disabled={savingBundle} onClick={() => void removeBundle(bundle.id)}>
                 Remove
               </button>
             </div>
@@ -3738,6 +3873,99 @@ function BundlesPanel({
         ))}
         {!settings.bundles.length ? <p className="muted">No bundles saved yet.</p> : null}
       </div>
+      <fieldset className="workspace-editor" disabled={savingBundle}>
+          <legend>{draftMode === "edit" ? "Edit bundle" : "Create bundle"}</legend>
+          {bundleLimit ? <p role="status">Limit of {MAX_BUNDLES} bundles reached. Edit an existing bundle or remove one before adding another.</p> : null}
+        {draftMode === "edit" ? <p className="muted">Editing {draftSourceName}</p> : null}
+        {draftMode === "duplicate" ? <p className="muted">Duplicating {draftSourceName}</p> : null}
+        <div className="form-grid">
+          <div className="field">
+            <label>Name</label>
+            <input className="input" ref={editorRef} aria-label="Bundle name" maxLength={MAX_BUNDLE_NAME_LENGTH} value={name} onChange={(event) => setName(event.target.value)} placeholder="Daily operations" />
+          </div>
+          <div className="field">
+            <label>Duration</label>
+            <select
+              className="select"
+              value={String(durationOptions.some((option) => option.value === durationHours) ? durationHours : durationOptions[0]?.value || durationHours)}
+              onChange={(event) => setDurationHours(Number(event.target.value))}
+              disabled={!durationOptions.length}
+              aria-label="Bundle duration"
+            >
+              {durationOptions.length ? (
+                durationOptions.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))
+              ) : (
+                <option value={durationHours}>Select roles first</option>
+              )}
+            </select>
+          </div>
+        </div>
+        <div className="field settings-field-gap">
+          <label>Justification</label>
+          <textarea
+            className="textarea justification-textarea"
+            rows={2}
+            maxLength={MAX_USER_JUSTIFICATION_LENGTH}
+            value={justification}
+            onChange={(event) => {
+              setJustification(event.target.value);
+              if (validationWarning) setValidationWarning("");
+            }}
+            placeholder="Optional default"
+            aria-label="Bundle default justification"
+          />
+        </div>
+        {validationWarning ? <p className="message error settings-inline-message">{validationWarning}</p> : null}
+        <div className="workspace-picker-tools">
+          <input type="search" className="input" aria-label="Search bundle items" placeholder="Search by name, scope or source"
+            value={bundleSearch} onChange={(event) => setBundleSearch(event.target.value)} />
+          <button className="btn" aria-pressed={selectedOnly} onClick={() => setSelectedOnly(!selectedOnly)}>
+            Selected · {selectedItemIds.size} / {MAX_BUNDLE_ITEMS}
+          </button>
+        </div>
+        {itemLimit ? <p role="status">Limit of {MAX_BUNDLE_ITEMS} items reached. Uncheck an item to add another.</p> : null}
+        {unavailable.length ? <section className="workspace-warning">
+          <div><strong>Unavailable items</strong>
+            <p>These items stay in the bundle unless you remove them. Their policies cannot be checked.</p>
+            {unavailable.map((id) => <label key={id} className="checkbox-option">
+              <input type="checkbox" checked onChange={() => toggle(id)} />{id}
+            </label>)}
+          </div>
+        </section> : null}
+        {!items.length ? <p className="muted">No eligible items cached. <a href="#role-access">Check access and refresh</a></p>
+          : !visibleItems.length ? <p className="muted">No items match this filter.</p> : null}
+        {selectedItems.length ? <p className="muted">Maximum available duration · {durationOptions.at(-1)?.label || "Check policies in the popup"}</p> : null}
+        {visibleItems.length ? <div className="checkbox-grid settings-section-gap workspace-picker">
+          {visibleItems.map((item) => {
+            const itemIdentity = getActivationItemIdentity(item);
+            return (
+            <label className="checkbox-option" key={itemIdentity}>
+              <input type="checkbox" checked={selectedItemIds.has(itemIdentity)} disabled={itemLimit && !selectedItemIds.has(itemIdentity)} onChange={() => toggle(itemIdentity)} />
+              <span>
+                <strong>{getDisplayName(item, settings, referenceData)}</strong>
+                <br />
+                <span className="muted">{popupTabLabel(item.type)} · {getScopeLabel(item, referenceData)}</span>
+                {item.displayName !== item.sourceName ? <span className="muted"> · {item.sourceName}</span> : null}
+              </span>
+            </label>
+            );
+          })}
+        </div> : null}
+        <div className="button-row settings-form-actions">
+          <button className="btn primary" onClick={() => void saveBundle()} disabled={!name.trim() || !selectedItemIds.size || bundleLimit || name.length > MAX_BUNDLE_NAME_LENGTH}>
+            {draftMode === "edit" ? "Save changes" : "Save bundle"}
+          </button>
+          {draftMode !== "create" ? (
+            <button className="btn" onClick={resetDraft}>
+              Cancel
+            </button>
+          ) : null}
+        </div>
+      </fieldset>
     </section>
   );
 }
@@ -4116,7 +4344,7 @@ function PreferencesPanel({
     // Edge may not expose an optional API namespace until its permission has
     // been granted. The Permissions API is therefore the capability gate.
     if (!chrome.permissions?.request) {
-      setNotificationPermissionError("This browser does not expose extension notifications. Request tracking still works in Settings > Activity & Usage.");
+      setNotificationPermissionError("This browser does not expose extension notifications. Request tracking still works in Settings > Activity.");
       setNotificationHealth((current) => ({ ...current, permission: "unsupported", nextReminderAt: undefined }));
       return false;
     }
@@ -4124,7 +4352,7 @@ function PreferencesPanel({
     try {
       const granted = await chrome.permissions.request({ permissions: ["notifications"] });
       if (!granted) {
-        setNotificationPermissionError("Notification permission was not granted. Request tracking still works in Settings > Activity & Usage.");
+        setNotificationPermissionError("Notification permission was not granted. Request tracking still works in Settings > Activity.");
         setNotificationHealth((current) => ({ ...current, permission: "missing", nextReminderAt: undefined }));
         return false;
       }
@@ -4132,7 +4360,7 @@ function PreferencesPanel({
       setNotificationHealth((current) => ({ ...current, permission: "granted" }));
       return true;
     } catch {
-      setNotificationPermissionError("This browser could not enable request notifications. Request tracking still works in Settings > Activity & Usage.");
+      setNotificationPermissionError("This browser could not enable request notifications. Request tracking still works in Settings > Activity.");
       setNotificationHealth((current) => ({ ...current, permission: "missing", nextReminderAt: undefined }));
       return false;
     } finally {
@@ -4260,7 +4488,7 @@ function PreferencesPanel({
   const pageCopy: Record<PreferencePage, { title: string; description: string }> = {
     appearance: {
       title: "Popup & Appearance",
-      description: "Choose visible tabs and refresh behavior, then control role details and appearance."
+      description: "Choose your theme, enabled sources, role details and refresh behavior."
     },
     activation: {
       title: "Activation & Notifications",
@@ -4289,7 +4517,7 @@ function PreferencesPanel({
     ? "This installation has the optional browser permission required for desktop notifications."
     : notificationDeliveryState === "attention"
       ? notificationHealth.permission === "unsupported"
-        ? "This browser does not expose the extension notification capability. Request tracking remains available in Activity & Usage."
+        ? "This browser does not expose the extension notification capability. Request tracking remains available in Activity."
         : "The saved setting is on, but this installation has not granted the optional notification permission. No desktop reminder can be delivered yet."
       : notificationDeliveryState === "checking"
         ? "Checking this installation's browser permission."
@@ -4324,7 +4552,7 @@ function PreferencesPanel({
         <>
           <div className="preference-section">
             <h3>Activation and extension timing</h3>
-            <p className="muted">Microsoft role policies can still reduce the available duration.</p>
+            <p className="muted">Microsoft role policies can still reduce the available duration. If one selected role has a one-hour limit, a two-hour default is shortened to one hour.</p>
             <div className="form-grid settings-section-gap popup-defaults-grid">
               <div className="field">
                 <label>Default activation duration</label>
@@ -4415,7 +4643,7 @@ function PreferencesPanel({
                   <option value={30}>30 minutes before</option>
                   <option value={60}>1 hour before</option>
                 </select>
-                <p className="muted">Used only when Microsoft returns an activation end time.</p>
+                <p className="muted">For access ending at 15:00, expect a reminder at {draft.expiryReminderMinutes === 60 ? "14:00" : `14:${60 - draft.expiryReminderMinutes}`}. Microsoft must return an end time.</p>
               </div>
             </div>
             <p className="muted notification-scope-note">
@@ -4430,23 +4658,29 @@ function PreferencesPanel({
           <div className="preference-section theme-preference-section">
             <div className="theme-preference-copy">
               <h3>Color theme</h3>
-              <p className="muted">Choose the appearance used by both the popup and Settings.</p>
+              <p className="muted">Preview how your display preferences affect the popup.</p>
             </div>
-            <button
-              type="button"
-              className="theme-mode-switch"
-              role="switch"
-              aria-checked={draft.darkMode}
-              aria-label="Dark mode"
-              onClick={() => updateDraft({ darkMode: !draft.darkMode })}
-            >
-              <span className={!draft.darkMode ? "active" : undefined}>Light mode</span>
-              <span className={draft.darkMode ? "active" : undefined}>Dark mode</span>
-            </button>
+            <div className="workspace-theme" role="radiogroup" aria-label="Color theme">
+              {[false, true].map((dark) => <label key={String(dark)}>
+                <input type="radio" name="theme" value={dark ? "dark" : "light"} checked={draft.darkMode === dark}
+                  onChange={() => updateDraft({ darkMode: dark })} />
+                {dark ? "Dark mode" : "Light mode"}
+              </label>)}
+            </div>
+            <div className={`workspace-preview ${draft.darkMode ? "night" : ""}`} aria-label="Popup preview">
+              <div><strong>Global Reader</strong>
+                <p>Entra · Tenant{draft.showActivationCounters ? " · 3 activations" : ""}</p>
+                {draft.showLastEnablementDate ? <p>Last enabled yesterday</p> : null}
+              </div>
+              <div><b>PIM active</b>
+                {draft.showRemainingActivationTime ? <p>24m 30s left</p> : null}
+                {draft.showEnablementDetails ? <p>Ends at 14:00</p> : null}
+              </div>
+            </div>
           </div>
           <div className="preference-section">
-            <h3>Enabled tabs</h3>
-            <p className="muted">Choose which role sources and saved bundles appear in the popup. Disabled role sources are not requested or refreshed; empty role tabs remain hidden automatically.</p>
+            <h3>Sources and bundles</h3>
+            <p className="muted">Choose what appears in the popup. QuickPIM++ only loads and refreshes the sources you enable.</p>
             <div className="checkbox-grid compact settings-section-gap enabled-features-grid">
               {PREFERENCE_FEATURES.map((feature) => (
                 <label className="checkbox-option preference-toggle" key={feature}>
@@ -4552,6 +4786,7 @@ function DataPanel({
 }) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [actionMessage, setActionMessage] = useState("");
+  const fileRead = useRef(0);
   const [stagedFileName, setStagedFileName] = useState("");
   const [confirmReset, setConfirmReset] = useState(false);
   const validation = useMemo(
@@ -4559,8 +4794,13 @@ function DataPanel({
     [exportText, settings, trackedRequests]
   );
   const isDirty = exportText !== exportBaselineText;
+  const [restoring, setRestoring] = useState(false);
+  const changes = useMemo(() => isDirty && validation.settings
+    ? previewBackup(settings, trackedRequests, validation.settings, validation.trackedRequests || trackedRequests)
+    : [], [settings, trackedRequests, validation, isDirty]);
 
   async function saveEditor() {
+    fileRead.current++;
     onClearMessage();
     onError("");
     setActionMessage("");
@@ -4572,9 +4812,13 @@ function DataPanel({
       onError("Saved data changed after this editor was opened. Reload saved data before applying this backup.");
       return;
     }
-    if (await onRestoreBackup(validation.settings, validation.trackedRequests || trackedRequests)) {
-      setExportText(stringifySettingsBackup(validation.settings, validation.trackedRequests || trackedRequests), false);
-      setStagedFileName("");
+    if (restoring) return;
+    setRestoring(true);
+    try {
+      // Only the background knows which unresolved requests were retained.
+      if (await onRestoreBackup(validation.settings, validation.trackedRequests || trackedRequests)) setStagedFileName("");
+    } finally {
+      setRestoring(false);
     }
   }
 
@@ -4608,7 +4852,11 @@ function DataPanel({
   }
 
   async function loadJsonFile(file: File | undefined) {
-    if (!file) return;
+    if (!file || restoring) return;
+    const read = ++fileRead.current;
+    const input = fileInputRef.current;
+    if (input) input.value = "";
+    if (isDirty && !window.confirm("Replace your unsaved JSON edits with this file? Cancel to keep your edits.")) return;
     onClearMessage();
     onError("");
     setActionMessage("");
@@ -4620,21 +4868,23 @@ function DataPanel({
         throw new Error("The settings file is larger than 1 MiB.");
       }
       const text = await file.text();
+      if (read !== fileRead.current || !fileInputRef.current) return;
       const nextValidation = validateSettingsBackup(text, settings, trackedRequests);
       if (!nextValidation.settings) {
         throw new Error(nextValidation.error || "The selected file is not a valid QuickPIM++ settings backup.");
       }
       const formatted = JSON.stringify(JSON.parse(text) as unknown, null, 2);
-      setExportText(formatted, formatted !== exportBaselineText);
+      const staged = new TextEncoder().encode(formatted).length <= MAX_SETTINGS_BACKUP_BYTES ? formatted : text;
+      setExportText(staged, staged !== exportBaselineText);
       setStagedFileName(file.name);
     } catch (fileError) {
-      onError(fileError instanceof Error ? fileError.message : String(fileError));
-    } finally {
-      if (fileInputRef.current) fileInputRef.current.value = "";
+      if (read === fileRead.current && fileInputRef.current)
+        onError(fileError instanceof Error ? fileError.message : String(fileError));
     }
   }
 
   function reloadSaved() {
+    fileRead.current++;
     onClearMessage();
     onError("");
     setActionMessage("Saved settings reloaded.");
@@ -4643,6 +4893,7 @@ function DataPanel({
   }
 
   async function resetAllSettings() {
+    fileRead.current++;
     setConfirmReset(false);
     if (await onResetSettings()) {
       setExportText(stringifySettingsBackup(DEFAULT_SETTINGS, trackedRequests), false);
@@ -4669,7 +4920,7 @@ function DataPanel({
           <DownloadIcon />
           <span>Download JSON</span>
         </button>
-        <button className="btn" onClick={() => fileInputRef.current?.click()}>
+        <button className="btn" disabled={restoring} onClick={() => fileInputRef.current?.click()}>
           <UploadIcon />
           <span>Load JSON file</span>
         </button>
@@ -4682,10 +4933,21 @@ function DataPanel({
           aria-label="Load QuickPIM++ settings JSON file"
         />
       </div>
+      {changes.length ? <div className="workspace-backup-preview">
+        <h3>Restore preview</h3>
+        <p>Active and unresolved requests are retained. The counts below include that merge and reflect the validated data.</p>
+        <table aria-label="Restore preview">
+          <thead><tr><th>Section</th><th>Added</th><th>Kept</th><th>Replaced</th><th>Removed</th></tr></thead>
+          <tbody>{changes.map((row) => <tr key={row.label}>
+            <th scope="row">{row.label}</th><td>{row.added}</td><td>{row.retained}</td><td>{row.replaced}</td><td>{row.removed}</td>
+          </tr>)}</tbody>
+        </table>
+        <p className="muted">Copy and download use the staged JSON until you apply or discard it.</p>
+      </div> : null}
       {stagedFileName && isDirty && validation.settings ? (
         <div className="settings-confirmation warning backup-staged-confirmation" role="status">
           <span><strong>{stagedFileName}</strong> is loaded but has not been restored yet.</span>
-          <button className="btn primary" disabled={externalChange} onClick={() => void saveEditor()}>
+          <button className="btn primary" disabled={externalChange || restoring} onClick={() => void saveEditor()}>
             <SaveIcon />
             <span>Apply loaded backup</span>
           </button>
@@ -4694,26 +4956,31 @@ function DataPanel({
       {externalChange && isDirty ? <p className="message warning settings-inline-message">Saved data changed elsewhere. Reload saved data before applying this editor so newer changes are not overwritten.</p> : null}
       {validation.error ? <p className="message error settings-inline-message" role="alert">{validation.error}</p> : null}
       {actionMessage ? <p className="message success settings-inline-message" role="status">{actionMessage}</p> : null}
-      <div className="field settings-section-gap">
-        <label>Settings JSON</label>
-        <textarea
-          aria-label="QuickPIM++ settings JSON"
-          className="textarea code-box"
-          value={exportText}
-          spellCheck={false}
-          onChange={(event) => {
-            setStagedFileName("");
-            setExportText(event.target.value, event.target.value !== exportBaselineText);
-          }}
-        />
-        <p className="muted">Loading a file does not change this installation until you apply it. Manual editor changes are also not autosaved.</p>
-      </div>
+      <details className="workspace-disclosure">
+        <summary>Advanced · Edit JSON</summary>
+        <div className="field settings-section-gap">
+          <label htmlFor="settings-editor">Settings JSON</label>
+          <textarea
+            id="settings-editor" disabled={restoring}
+            aria-label="QuickPIM++ settings JSON"
+            className="textarea code-box"
+            value={exportText}
+            spellCheck={false}
+            onChange={(event) => {
+              fileRead.current++;
+              setStagedFileName("");
+              setExportText(event.target.value, event.target.value !== exportBaselineText);
+            }}
+          />
+          <p className="muted">Loading a file does not change this installation until you apply it. Manual editor changes are also not autosaved.</p>
+        </div>
+      </details>
       <div className="button-row settings-form-actions backup-editor-actions">
-        <button className="btn primary" disabled={!isDirty || !validation.settings || externalChange} onClick={() => void saveEditor()}>
+        {!stagedFileName && <button className="btn primary" disabled={restoring || !isDirty || !validation.settings || externalChange} onClick={() => void saveEditor()}>
           <SaveIcon />
           <span>Save changes</span>
-        </button>
-        <button className="btn" disabled={!isDirty} onClick={reloadSaved}>
+        </button>}
+        <button className="btn" disabled={restoring || !isDirty} onClick={reloadSaved}>
           <ResetIcon />
           <span>Reload saved</span>
         </button>
@@ -4723,11 +4990,11 @@ function DataPanel({
           <h3>Reset settings</h3>
           <p className="muted">Restore all QuickPIM++ settings and locally stored preferences to their defaults.</p>
         </div>
-        <button className="btn danger" onClick={() => setConfirmReset(true)}>Reset all settings</button>
+        <button className="btn danger" disabled={restoring} onClick={() => setConfirmReset(true)}>Reset all settings</button>
       </div>
       {confirmReset ? (
         <div className="settings-confirmation danger" role="alertdialog" aria-label="Reset all QuickPIM++ settings">
-          <span>This resets aliases, favorites, justifications, bundles, usage data, history, and preferences. Captured tokens are not changed.</span>
+          <span>This resets aliases, favorites, justifications, bundles, usage data, history, and preferences. Unsaved JSON will be discarded. Captured tokens and tracked requests are kept.</span>
           <div className="button-row nowrap">
             <button className="btn danger" onClick={() => void resetAllSettings()}>Reset everything</button>
             <button className="btn" onClick={() => setConfirmReset(false)}>Cancel</button>
@@ -4778,7 +5045,7 @@ function ResetDataPanel({
       <div className="panel-title-row">
         <div>
           <h2>Reset QuickPIM++</h2>
-          <p className="muted">Erase all extension data from this browser profile and return QuickPIM++ to its first-run state.</p>
+          <p className="muted">Clear this browser profile and request deletion of shared QuickPIM++ data in browser sync.</p>
         </div>
       </div>
       <div className="settings-subsection backup-recommendation">
@@ -4790,8 +5057,10 @@ function ResetDataPanel({
       </div>
       <div className="settings-danger-zone reset-extension-zone">
         <div>
-          <h3>Start from scratch</h3>
-          <p className="muted">This removes settings, aliases, favorites, justifications, bundles, usage and request history, learned names, caches, drafts, tracked requests, and captured session tokens.</p>
+          <h3>On this installation</h3>
+          <p className="muted">This removes settings, aliases, favorites, justifications, bundles, usage and request history, learned names, caches, drafts, tracked requests, and captured session tokens. Microsoft access stays unchanged.</p>
+          <h3>Across linked installations</h3>
+          <p>Shared settings and history are deleted from browser sync. Sync pauses on linked installations when they receive the deletion. If offline, the browser retries later. Local copies on other devices may remain.</p>
         </div>
         <button className="btn danger" onClick={() => setConfirming(true)}>Erase all extension data</button>
       </div>
@@ -4803,7 +5072,7 @@ function ResetDataPanel({
               checked={acknowledged}
               onChange={(event) => setAcknowledged(event.target.checked)}
             />
-            <span>I understand this cannot be undone without a backup.</span>
+            <span>I understand this cannot be undone without a backup. Clear local data and delete the shared sync copy, even if deletion must be retried later.</span>
           </label>
           <div className="button-row nowrap">
             <button className="btn danger" disabled={!acknowledged || isResetting} onClick={() => void resetEverything()}>
@@ -4815,25 +5084,6 @@ function ResetDataPanel({
       ) : null}
     </section>
   );
-}
-
-function tabLabel(tab: SettingsTab): string {
-  const labels: Record<SettingsTab, string> = {
-    home: "Home",
-    "role-access": "Role Access",
-    appearance: "Popup & Appearance",
-    aliases: "Names & Aliases",
-    activation: "Activation & Notifications",
-    justifications: "Justifications",
-    bundles: "Bundles",
-    activity: "Activity & Usage",
-    sync: "Browser Sync",
-    diagnostics: "Diagnostics",
-    backup: "Backup & Restore",
-    reset: "Reset QuickPIM++",
-    about: "About"
-  };
-  return labels[tab];
 }
 
 function tabFromHash(): SettingsTab {
@@ -5090,7 +5340,8 @@ async function fetchActivationSnapshot(targets: AccessSetupTarget[]): Promise<Ac
     const snapshot = await sendMessage<ActivationSnapshot>(
       {
         action: "getActivationSnapshot",
-        targets
+        targets,
+        refresh: "all"
       },
       { timeoutMs: ACTIVATION_SNAPSHOT_TIMEOUT_MS, timeoutMessage: `${targets.map(popupTabLabel).join(", ")} refresh timed out. Cached data remains available.` }
     );
@@ -5098,7 +5349,7 @@ async function fetchActivationSnapshot(targets: AccessSetupTarget[]): Promise<Ac
       return snapshot;
     }
   } catch (error) {
-    if (isOperationTimeoutError(error)) {
+    if (isOperationTimeoutError(error) || !/unsupported|unknown (?:action|message)/i.test(String(error))) {
       throw error;
     }
     // Fall through to the legacy paired calls for compatibility with older/background test runtimes.

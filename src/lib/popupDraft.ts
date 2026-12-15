@@ -9,18 +9,18 @@ import { createStorageMutationLock } from "./storageMutation";
 export const POPUP_DRAFT_KEY = "quickPimPopupDraft.v1";
 
 const POPUP_DRAFT_TTL_MS = 24 * 60 * 60 * 1000;
-const MAX_SELECTED_IDS = 100;
+export const MAX_SELECTED_IDS = 100;
 const MAX_ITEM_ID_LENGTH = 512;
-const MAX_SEARCH_LENGTH = 120;
+export const MAX_SEARCH_LENGTH = 120;
 const MAX_TICKET_FIELD_LENGTH = 128;
 const MAX_IDENTITY_FIELD_LENGTH = 128;
 const MAX_FUTURE_CLOCK_SKEW_MS = 5 * 60 * 1000;
 const withPopupDraftMutationLock = createStorageMutationLock("quickPimPopupDraftMutation");
 
-const POPUP_TABS: PopupTab[] = ["directoryRole", "pimGroup", "azureRole", "bundles"];
+const POPUP_TABS: PopupTab[] = ["all", "directoryRole", "pimGroup", "azureRole", "bundles"];
 const SORT_MODES: SortMode[] = ["name", "lastUsed", "activationCount", "scope"];
 const SORT_DIRECTIONS: SortDirection[] = ["ascending", "descending"];
-const QUICK_FILTERS: QuickFilter[] = ["active"];
+const QUICK_FILTERS: QuickFilter[] = ["active", "pending"];
 
 export interface PopupDraft {
   updatedAt: number;
@@ -71,6 +71,23 @@ export async function savePopupDraft(draft: PopupDraftInput, now = Date.now()): 
   });
 }
 
+// A review in Settings may race a popup opened in another window. Compare
+// inside the same lock as normal popup writes before replacing its draft.
+export async function savePopupDraftIfUnchanged(
+  draft: PopupDraftInput, expected: PopupDraft | undefined, now = Date.now()
+): Promise<boolean> {
+  const next = sanitizePopupDraft({ ...draft, updatedAt: now }, now);
+  if (!next?.selectedIds.length || next.selectedIds.length !== draft.selectedIds.length) {
+    throw new Error("This request cannot be prepared safely. Select the item in the popup.");
+  }
+  return withPopupDraftMutationLock(async () => {
+    const current = await loadPopupDraft(now);
+    if (JSON.stringify(current) !== JSON.stringify(expected)) return false;
+    await chrome.storage.local.set({ [POPUP_DRAFT_KEY]: next });
+    return true;
+  });
+}
+
 export async function clearPopupDraft(): Promise<void> {
   const storage = chrome.storage.local;
   return withPopupDraftMutationLock(() => storage.remove(POPUP_DRAFT_KEY));
@@ -117,18 +134,18 @@ export function sanitizePopupDraft(value: unknown, now = Date.now()): PopupDraft
   const draft: PopupDraft = {
     updatedAt,
     ...(typeof value.submittedOperationId === "string" && /^[a-zA-Z0-9_-]{1,100}$/.test(value.submittedOperationId) ? { submittedOperationId: value.submittedOperationId } : {}),
-    tab: isPopupTab(value.tab) ? value.tab : "directoryRole",
+    tab: isPopupTab(value.tab) ? value.tab : "all",
     search: sanitizeString(value.search, MAX_SEARCH_LENGTH),
     sortMode,
     sortDirection: isSortDirection(value.sortDirection) ? value.sortDirection : defaultSortDirection(sortMode),
     quickFilters: sanitizeQuickFilters(value.quickFilters),
     selectedIds,
     durationHours: sanitizeDuration(value.durationHours),
-    justification: sanitizeUserJustification(value.justification),
-    ticketSystem: sanitizeString(value.ticketSystem, MAX_TICKET_FIELD_LENGTH),
-    ticketNumber: sanitizeString(value.ticketNumber, MAX_TICKET_FIELD_LENGTH),
+    justification: selectedIds.length ? sanitizeUserJustification(value.justification) : "",
+    ticketSystem: selectedIds.length ? sanitizeString(value.ticketSystem, MAX_TICKET_FIELD_LENGTH) : "",
+    ticketNumber: selectedIds.length ? sanitizeString(value.ticketNumber, MAX_TICKET_FIELD_LENGTH) : "",
     isActivationReviewOpen: Boolean(value.isActivationReviewOpen && selectedIds.length),
-    ...(isPopupRequestMode(value.requestMode) ? { requestMode: value.requestMode } : {}),
+    ...(selectedIds.length && isPopupRequestMode(value.requestMode) ? { requestMode: value.requestMode } : {}),
     ...(tenantId ? { tenantId } : {}),
     ...(principalId ? { principalId } : {})
   };
@@ -140,7 +157,7 @@ export function hasPopupDraftContent(draft: PopupDraftInput): boolean {
   return Boolean(
     draft.selectedIds.length ||
       draft.search.trim() ||
-      draft.tab !== "directoryRole" ||
+      draft.tab !== "all" ||
       draft.sortMode !== "name" ||
       draft.sortDirection === "descending" ||
       draft.quickFilters?.length

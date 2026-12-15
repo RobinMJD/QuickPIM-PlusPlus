@@ -178,6 +178,7 @@ function setReference(target: Record<string, ReferenceValue>, key: string | unde
   if (!safeKey || !isSafeRecordKey(safeKey) || !safeName) {
     return;
   }
+  if (target[safeKey]?.name === safeName) return;
   target[safeKey] = { name: safeName, updatedAt };
 }
 

@@ -2,7 +2,7 @@ import { CLAIMS_CHALLENGE_MESSAGE, isClaimsChallengeMessage } from "./apiErrors"
 import { sanitizeErrorMessage } from "./security";
 
 export class MicrosoftApiError extends Error {
-  constructor(message: string, readonly status: number, readonly code?: string) {
+  constructor(message: string, readonly status: number, readonly code?: string, readonly retryAfter?: string) {
     super(sanitizeErrorMessage(message));
     this.name = "MicrosoftApiError";
   }
@@ -36,7 +36,7 @@ export async function readMicrosoftApiError(response: Response): Promise<Microso
   } else {
     message = text.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim() || fallback;
   }
-  return new MicrosoftApiError(message, response.status, code);
+  return new MicrosoftApiError(message, response.status, code, response.headers.get("retry-after") || undefined);
 }
 
 function getErrorRecord(payload: unknown): Record<string, unknown> | undefined {

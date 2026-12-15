@@ -1,11 +1,78 @@
 import { describe, expect, test } from "vitest";
-import { getRequestItemProgress, requestBlocksItem, getRequestActivitySummary, isRequestOperationFinished, shouldShowPopupRequest, getRequestRowProgress, POPUP_RESULT_NOTICE_MS, REQUEST_CONFIRMATION_MS } from "../src/lib/requestActivity";
-import { archiveLegacyPopupResults, createRequestOperationItems, markRequestOperationResultsSeen, sanitizeRequestOperations, REQUEST_OPERATIONS_LOCAL_KEY } from "../src/lib/requestOperations";
+import {
+  createRequestProgressIndex, nextRequestDisplayChange, getRequestItemProgress, requestBlocksItem,
+  getRequestActivitySummary, isRequestOperationFinished, shouldShowPopupRequest, getRequestRowProgress,
+  POPUP_RESULT_NOTICE_MS, REQUEST_CONFIRMATION_MS
+} from "../src/lib/requestActivity";
+import {
+  requestOperationMatchesIdentity, archiveLegacyPopupResults, createRequestOperationItems,
+  markRequestOperationResultsSeen, sanitizeRequestOperations, REQUEST_OPERATIONS_LOCAL_KEY
+} from "../src/lib/requestOperations";
 import { validateQuickPimMessage } from "../src/lib/messages";
 import type { ActivationItem, RequestOperationRecord, TrackedPimRequest } from "../src/lib/types";
 const item: ActivationItem = { id: "directoryRole:role-1:/administrativeUnits/unit-a", type: "directoryRole", sourceName: "Groups Administrator", displayName: "Groups Administrator", principalId: "account-a", tenantId: "tenant-a", scopeLabel: "Restricted unit A", status: "eligible", roleDefinitionId: "role-1", directoryScopeId: "/administrativeUnits/unit-a", activationPolicyState: "ready", activationRequirements: { justification: true, ticket: true } };
 function operation(): RequestOperationRecord { const now = Date.now(); return { id: "request_test_1234", action: "activate", state: "running", itemIds: [item.id], items: createRequestOperationItems([item], now), targets: ["directoryRole"], principalId: item.principalId, tenantId: item.tenantId, durationHours: 4, justification: "Resolve incident INC-1245 for the application team", ticketInfo: { ticketSystem: "ServiceNow", ticketNumber: "INC-1245" }, startedAt: now, updatedAt: now }; }
 describe("durable request presentation", () => {
+  test("private details require an unambiguous original account and tenant", () => {
+    const request = operation();
+    for (const identity of [{}, { tenantId: item.tenantId }, { principalId: item.principalId },
+      { ...item, mismatch: true }, { ...item, tenantId: "other" }, { ...item, principalId: "other" }]) {
+      expect(requestOperationMatchesIdentity(request, identity)).toBe(false);
+    }
+    expect(requestOperationMatchesIdentity(request, { ...item, principalId: item.principalId.toUpperCase() })).toBe(true);
+    request.items![0].principalId = "other";
+    expect(requestOperationMatchesIdentity(request, item)).toBe(false);
+  });
+  test("row lookup, request details and refresh activity agree across boundaries and scope", () => {
+    const op = operation();
+    op.state = "complete";
+    op.items![0].state = "terminal";
+    const start = op.startedAt + 3_600_000;
+    const request = { operationId: op.id, id: "request", itemId: item.id, tenantId: item.tenantId,
+      principalId: item.principalId, status: "scheduled", activeFrom: new Date(start).toISOString() } as TrackedPimRequest;
+    const scheduled = createRequestProgressIndex([op], [request], [item], start - 1);
+    expect(scheduled.forItem(item)).toMatchObject({ waiting: true, status: "scheduled" });
+    expect(scheduled.isBusy(item)).toBe(false);
+    expect(getRequestActivitySummary([op], [request], scheduled.resolve)).toBe("1 pending request");
+    expect(nextRequestDisplayChange([op], [request], start - 1)).toBe(start);
+    const pending = createRequestProgressIndex([op], [request], [item], start);
+    expect(pending.forItem({ ...item })).toEqual(pending.resolve(op, op.items![0], [request]));
+    expect(pending.forItem(item)).toMatchObject({ label: "Confirming activation", status: "provisioning" });
+    expect(pending.isBusy(item)).toBe(true);
+    expect(pending.isBusy({ ...item, mismatch: true })).toBe(false);
+    expect(pending.isBusy({ ...item, principalId: "other" })).toBe(false);
+    expect(pending.forItem({ ...item, id: "directoryRole:role-1:/" })).toBeUndefined();
+    expect(pending.forItem({ ...item, principalId: "other" })).toBeUndefined();
+    const unavailable = createRequestProgressIndex([op], [request], [item], start + 90_000);
+    expect(unavailable.forItem(item)).toMatchObject({ status: "statusUnavailable", attention: true });
+    expect(unavailable.isBusy(item)).toBe(false);
+    expect(isRequestOperationFinished(op, [request], unavailable.resolve)).toBe(false);
+  });
+  test("an approval or sign-in wait stays visible without a busy indicator", () => {
+    const op = operation();
+    op.waitingForAccess = true;
+    const waiting = createRequestProgressIndex([op], [], [item]);
+    expect(waiting.forItem(item)).toMatchObject({ waiting: true, pending: true, attention: true });
+    expect(waiting.isBusy(item)).toBe(false);
+    const approval = { operationId: op.id, itemId: item.id, tenantId: item.tenantId, principalId: item.principalId, status: "pendingApproval" } as TrackedPimRequest;
+    expect(createRequestProgressIndex([op], [approval], [item]).isBusy(item)).toBe(false);
+    expect(getRequestActivitySummary([op], [approval])).toBe("1 pending request");
+  });
+  test("a bundle member cannot borrow a later member's confirmation window", () => {
+    const op = operation();
+    op.state = "complete";
+    op.items![0].state = "terminal";
+    op.items![0].result = { itemId: item.id, itemName: item.displayName, success: true, requestStatus: "active" };
+    const later = op.startedAt + 3_600_000;
+    const other = { ...item, id: "directoryRole:role-1:/" };
+    op.items!.push({ ...op.items![0], itemId: other.id });
+    const request = { operationId: op.id, itemId: other.id, tenantId: item.tenantId, principalId: item.principalId,
+      status: "active", completedAt: new Date(later).toISOString() } as TrackedPimRequest;
+    const index = createRequestProgressIndex([op], [request], [item, other], later + 1);
+    expect(index.forItem(item)).toBeUndefined();
+    expect(index.forItem(other)?.label).toBe("Confirming activation");
+    expect(nextRequestDisplayChange([op], [request], later + 1)).toBe(later + REQUEST_CONFIRMATION_MS);
+  });
   test("retains names, exact scope and immutable request parameters without accepting token fields", () => {
     const entry = operation(); entry.resumePayload = { items: [{ ...item, raw: { token: "must-not-persist" }, token: "must-not-persist" } as ActivationItem], durationHours: entry.durationHours, justification: entry.justification, ticketInfo: entry.ticketInfo };
     const restored = sanitizeRequestOperations([{ ...entry, token: "must-not-persist", resumePayload: { ...entry.resumePayload, token: "must-not-persist" } }])[0];

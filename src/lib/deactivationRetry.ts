@@ -154,7 +154,7 @@ export async function runDueDeactivationRetries(options: {
       const response = await options.submit(entry, current);
       const result = response.results.find((candidate) => candidate.itemId === current.id);
       if (!result?.success) throw new Error(result?.error || response.errors[0]?.error || "The retry did not confirm a disable request. Check Microsoft PIM before retrying.");
-      await finish(entry.id, "submitted", "Disable requested. Follow its Microsoft status in Activity & Usage.");
+      await finish(entry.id, "submitted", "Disable requested. Follow its Microsoft status in Activity.");
     } catch (error) {
       await finish(entry.id, "failed", sanitizeErrorMessage(error) || "Disable retry stopped. Check Microsoft PIM.");
     }

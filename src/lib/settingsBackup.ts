@@ -1,8 +1,17 @@
 import { DEFAULT_SETTINGS, mergeImportedSettings, mergeSettings } from "./settings";
-import { sanitizeTrackedRequestStore } from "./requestTracking";
+import { loadTrackedRequests, sanitizeTrackedRequestStore } from "./requestTracking";
 import type { QuickPimSettings, TrackedPimRequestStore } from "./types";
 
 export const MAX_SETTINGS_BACKUP_BYTES = 1024 * 1024;
+
+// Include locally tracked requests in migration even when there are no custom preferences.
+export async function hasMigrationData(settings: QuickPimSettings) {
+  return hasPortableSettingsData(settings, await loadTrackedRequests());
+}
+
+export async function exportMigrationBackup(settings: QuickPimSettings) {
+  return stringifySettingsBackup(settings, await loadTrackedRequests());
+}
 
 export interface SettingsBackupValidation {
   settings?: QuickPimSettings;

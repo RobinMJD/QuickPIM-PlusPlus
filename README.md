@@ -10,7 +10,7 @@ QuickPIM++ keeps just-in-time access intact while removing the repeated portal n
   <a href="https://microsoftedge.microsoft.com/addons/detail/quickpim/kkonicmefghaignpfelhjfpmpecjgfld"><img src="docs/images/store-badges/microsoft-edge-addons.png" alt="Get it from Microsoft Edge" height="58"></a>
 </p>
 
-Current version: **v2.19.0**
+Current version: **v2.20.0**
 
 ![QuickPIM++ popup showing eligible Microsoft Entra roles](docs/images/screenshot-01-popup-roles-1280x800.png)
 
@@ -60,7 +60,9 @@ Work with eligible Azure resource roles across subscriptions, resource groups, m
 
 ## Built For Daily PIM Work
 
-- Search by role, group, resource, or scope.
+- Press **/** to search by alias, original name, group, resource or scope across enabled sources. Press **Esc** to clear the search.
+- Filter by source, **Active** or **Pending**. Select both status filters to see either kind of access.
+- Check an approval or a scheduled start with the refresh button on that row. A scheduled start triggers verification. Only a matching assignment confirms active access.
 - Sort in either direction and keep the last-used order.
 - Pin favorites above the rest of the current result set.
 - Apply local aliases when organizational names are clearer than Microsoft display names.
@@ -68,24 +70,26 @@ Work with eligible Azure resource roles across subscriptions, resource groups, m
 - Create mixed bundles containing Entra roles, PIM groups, and Azure roles.
 - Skip already-active bundle entries and preflight blocked, pending, or policy-limited items.
 - Keep activation and deactivation selections separate so each request has one clear intent.
-- Track approval, provisioning, completion, denial, failure, and expiry from Settings > Activity & Usage.
-- Activate, deactivate, extend access, or submit a bundle, then keep working. The compact **Requests** strip shows ongoing and recent work; **View requests** reveals each item, scope, duration, submitted parameters, and Microsoft status. Closing the popup does not cancel requests, and reopening it does not rebuild their submitted forms.
+- Open **Settings → Activity** for the request timeline, status changes, failures and expiry.
+- Activate, deactivate, extend access or submit a bundle, then keep working. **View requests** shows the items, scopes, duration, submitted parameters and Microsoft status. Closing the popup leaves the work running. When you return, progress resumes from the background worker and completed notices disappear automatically.
 - A separate selection can be prepared while other requests run. Only requests for the same account, item and scope are blocked. Submitted parameters remain fixed even when you edit a new form.
 - After a browser restart, accepted or uncertain writes are reconciled without automatic resubmission. Never-sent items may resume within 15 minutes when usable access to the original Microsoft account returns. No work executes while the browser is closed.
 - If Microsoft rejects an early disable because of its five-minute minimum, choose **Retry automatically at …**. One background retry checks the exact original activation before disabling it. You can close the popup or cancel the queued retry; the browser must be running with usable access to the same Microsoft account. A missed window, sign-in requirement, or uncertain result stops the retry visibly.
 - Continue selected PIM access after expiry with a policy-capped scheduled extension.
 - Optionally notify when a request changes state or active access is close to expiry.
-- Preserve popup selections and request inputs when the popup closes or Microsoft requires an interactive prompt.
-- Keep working from cached role data while stale sources refresh in the background.
+- Resume saved request inputs after reopening the popup or completing a Microsoft prompt. Private draft fields require the same verified account and tenant.
+- Keep working from cached role data during refresh. If a check fails, use **Retry** for that source. The popup retains the last verified state and blocks conflicting actions until verification succeeds.
 - Keep convenience data synchronized between signed-in installations of the same Store edition, with per-install controls, user-friendly device names, concurrent activity merging, and a cloud-data purge action.
 
 ## A Shorter Path To Activation
 
 1. Install QuickPIM++ from the Chrome Web Store or Microsoft Edge Add-ons.
 2. Sign in to the Microsoft Entra admin center with your usual administrative account.
-3. Use the popup Refresh action when access needs to be captured or renewed.
-4. Choose an Entra role, PIM group, Azure role, or bundle.
-5. Select **Continue**, review the allowed duration and required audit inputs, then submit.
+3. Select **Load roles**. To limit which sources are loaded, use **Choose sources** or **Settings → Appearance**.
+4. Select the roles and groups you need. Check the scope under each name.
+5. Choose **Review activation**. Confirm the account, selected items, duration and any required reason or ticket, then submit.
+
+For saved combinations, open **Bundles** to see which items are ready and which would be skipped. **Activate now** is available for complete bundles with usable defaults. Review a partial bundle before submitting the ready items.
 
 QuickPIM++ scans existing Microsoft portal tabs first. When more portal access is needed, it opens only the enabled role-source pages required for recovery in a temporary background tab group and closes them after usable access is captured. If Microsoft requires sign-in, MFA, tenant selection, or another prompt, QuickPIM++ pauses safely and tells you where interaction is required.
 
@@ -148,6 +152,8 @@ Useful verification commands:
 ```bash
 npm run type-check
 npm run test:e2e
+# Run the same extension suite with Microsoft Edge installed
+QUICKPIM_TEST_BROWSER=msedge npm run test:e2e
 npm run check:edge
 npm audit --audit-level=low
 node scripts/check-version-sync.mjs
@@ -183,6 +189,8 @@ See [GitHub Releases](https://github.com/RobinMJD/QuickPIM-PlusPlus/releases) fo
 - `SECURITY_REVIEW.md`: reviewed threat model, token handling, permissions, storage, and accepted risks.
 
 ## Attribution
+
+The popup uses [Lucide](https://lucide.dev/) icons. The [icon license and credits](public/img/lucide/LICENSE.txt) are included with the extension.
 
 Concept credit: [Daniel Bradley](https://github.com/DanielBradley1/QuickPIM), who created the original QuickPIM idea.
 

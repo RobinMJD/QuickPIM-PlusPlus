@@ -25,18 +25,18 @@ Find the access you need, choose a policy-compliant duration, provide a meaningf
 
 Highlights:
 
-- Separate views for Microsoft Entra roles, PIM groups, and Azure resource roles.
+- One searchable list with distinct icons for Microsoft Entra roles, PIM groups and Azure resource roles.
 - Friendly names for roles, groups, subscriptions, administrative units, devices, and scopes when available.
 - Favorites, aliases, search, sorting, saved justifications, and recent reason history.
 - Activation bundles that skip already-active items and validate requirements before submission.
 - Policy-aware duration choices plus clear approval, justification, ticket, and active-until details.
-- Requests continue in the background while you close the popup or start unrelated work. Expand Requests to see each item, scope, submitted parameters, approval state, and result.
+- Requests continue in the background while you close the popup or start unrelated work. Select View requests to see each item, scope, submitted parameters, approval state, and result.
 - Local activity history and optional request-status notifications.
 - An optional, cancellable background retry when Microsoft temporarily blocks early deactivation.
 - Optional browser-account sync for useful preferences, aliases, favorites, justifications, bundles, usage, and recent activity within Chrome or Edge.
 - Guided Role Access recovery that opens only the Microsoft portal pages needed to refresh access.
 - Session-only token storage, local-only access data, and bounded browser-account sync controls for non-token convenience data.
-- Dark mode, configurable tabs, import/export, and background cache refresh.
+- Active and Pending filters, individual status checks, scheduled start times, dark mode and backup previews.
 
 QuickPIM++ does not require a dedicated app registration, manual token entry, or a developer-controlled backend. It works with validated Microsoft portal tokens available in the signed-in browser session. Tokens and extension settings are not sold or sent to the developer.
 
@@ -44,11 +44,11 @@ Getting started:
 
 1. Use a work or school account in a Microsoft Entra tenant licensed for Privileged Identity Management (PIM). Your administrator must already have assigned the account eligible access to at least one supported role or PIM group. A personal Microsoft account or a permanent active assignment without eligibility is not sufficient for activation.
 2. Sign in to https://entra.microsoft.com/ in the same browser profile as QuickPIM++. Confirm that your eligible assignment appears in the portal's PIM My roles page.
-3. Open the extension popup, then Settings > Role Access > Open missing portal pages. Complete Microsoft sign-in, MFA, or tenant selection if requested. Return and select Recheck now if access has not refreshed automatically.
-4. Reopen the popup, select Entra Roles and your eligible assignment, then Continue. Choose an offered Activation time and enter any required justification or ticket details. Select Activate 1 selected to submit a real Microsoft PIM activation request.
-5. An approved activation displays active access and an expiry time. If the role requires approval, the request remains pending until its configured approver responds. Check Settings > Activity & Usage and the Microsoft PIM portal for its status.
+3. Choose Load roles. If Microsoft asks you to sign in or choose a tenant, complete the prompt. For missing sources, use Settings > Access > Open missing portal pages and select Recheck now.
+4. Search across All sources and select the eligible role with the correct scope. Choose Review activation. Check your account and duration, then enter any required justification or ticket. Activate 1 item submits a real PIM request.
+5. Use Pending to see scheduled and pending requests. Check one request with the refresh icon on its row. Open Settings > Activity for its timeline. A scheduled start triggers a check for active access.
 
-PIM Groups and Azure Roles follow the same pattern but need their own eligible assignments. Without the corresponding access, a source may be empty or hidden; enabled sources are controlled in Settings > Popup & Appearance. Settings and appearance can be explored without tenant access, but the extension has no sample roles or built-in demo account. QuickPIM++ cannot create eligibility or bypass Microsoft licensing, MFA, approval, or role policies.
+PIM Groups and Azure Roles follow the same pattern but need their own eligible assignments. Without the corresponding access, a source may be empty or hidden. Choose sources in Settings > Appearance. Settings and appearance can be explored without tenant access, but the extension has no sample roles or built-in demo account. QuickPIM++ cannot create eligibility or bypass Microsoft licensing, MFA, approval, or role policies.
 
 ## Privacy Disclosure
 
@@ -58,16 +58,16 @@ QuickPIM++ handles authentication tokens, PIM assignment metadata, request ident
 
 Use the complete text in [certification-notes.txt](certification-notes.txt) for Partner Center's **Notes for certification** field. The automated Edge publisher reads this same file. The notes identify the primary purpose, required test account, exact UI steps, expected results, and missing-access behavior.
 
-For a review of v2.18.16, test popup closure and browser restart using the Requests strip. Submitted parameters remain fixed and independent requests can run together. Only never-sent work can resume after a restart, with fresh original-account access within 15 minutes; uncertain writes are never replayed. Also verify that a five-minute-minimum deactivation rejection offers **Retry automatically at …**. Accepting schedules one background retry for the exact original activation; **Cancel retry** cancels it before execution. The browser must be running with usable access to the original Microsoft account. No portal sign-in is opened automatically and an uncertain result is never resent. Follow the complete certification notes above to test the submitted package.
+To check recovery, close the popup during a request and reopen it. The submitted items and parameters remain visible. Restarting the browser never resubmits an uncertain request. Unsent items can resume if the original account reconnects within 15 minutes of the request starting.
 
 Reviewer reference:
 
 - Test with an authorized non-production tenant/account. The account needs an existing eligible assignment and a [PIM license](https://learn.microsoft.com/en-us/entra/id-governance/privileged-identity-management/pim-getting-started) such as Microsoft Entra ID P2 or Microsoft Entra ID Governance. QuickPIM++ does not supply a shared test account or create tenant access.
 - Use the submitted Edge package in Edge, rather than the Chrome Web Store edition. Pin it from the browser's Extensions menu and use the same browser profile for the Microsoft portal session.
-- Settings > Role Access contains **Access status & recovery**. Recovery opens the needed Microsoft pages in a collapsed background tab group. **Continue Microsoft sign-in** indicates that the tester must complete the Microsoft prompt. **Recheck now** refreshes the access checks.
-- **Activate 1 selected** sends a real PIM request. Use a meaningful justification such as `Microsoft Edge certification: verify temporary activation of the test account role.` Generic `test` or `testing` is intentionally rejected.
-- Check **Settings > Activity & Usage > Requests > Check status** and the matching Microsoft PIM portal. Pending approval is expected for approval-protected assignments; it is not a completed activation.
-- To test early deactivation where supported, select the active assignment, then **Continue > Disable 1 selected**. Microsoft may require the activation to remain active for five minutes first.
+- Settings > Access contains **Access status & recovery**. Recovery opens the needed Microsoft pages in a collapsed background tab group. **Continue Microsoft sign-in** indicates that the tester must complete the Microsoft prompt. **Recheck now** refreshes the access checks.
+- **Activate 1 item** sends a real PIM request. Use a meaningful justification such as `Microsoft Edge certification: verify temporary activation of the test account role.` Generic `test` or `testing` is intentionally rejected.
+- Check **Settings > Activity > Requests > Check status** and the matching Microsoft PIM portal. Pending approval is expected for approval-protected assignments; it is not a completed activation.
+- To test early deactivation where supported, select the active assignment, then **Review deactivation > Disable 1 item**. Microsoft may require the activation to remain active for five minutes first.
 - PIM Groups and Azure Roles require their own eligible assignments. Tenant-free checks cover Settings, saved justifications, appearance, and backup controls; they do not validate PIM activation.
 - Screenshots use fictional demonstration data. They do not represent credentials or a demo mode available in the submitted package.
 

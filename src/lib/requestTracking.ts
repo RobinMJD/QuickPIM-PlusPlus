@@ -1,4 +1,5 @@
 import { getUnscopedActivationItemIdentity } from "./activationIdentity";
+import { MicrosoftApiError } from "./microsoftApiError";
 import { durationHoursToIso, getActiveUntilFromScheduleInfo } from "./pim";
 import { sanitizeErrorMessage, validateCapturedToken } from "./security";
 import { createStorageMutationLock } from "./storageMutation";
@@ -6,6 +7,8 @@ import type {
   AccessSetupTarget,
   ActivationItem,
   ActivityAction,
+  DirectoryRoleApi,
+  PimGroupApi,
   TrackedPimRequest,
   TrackedPimRequestStatus,
   TrackedPimRequestStore
@@ -22,6 +25,7 @@ export const EXPIRY_REMINDER_CATCH_UP_GRACE_MS = 60 * 60 * 1000;
 export const EXPIRY_REMINDER_RETRY_DELAY_MS = 5 * 60 * 1000;
 export const ACTIVE_ASSIGNMENT_VISIBILITY_GRACE_MS = 30 * 60 * 1000;
 export const ACTIVE_ASSIGNMENT_RECHECK_MS = 10 * 60 * 1000;
+export const SCHEDULE_START_CONFIRMATION_MS = 60_000;
 
 const MAX_TRACKED_REQUESTS = 100;
 const MAX_ID_LENGTH = 512;
@@ -131,6 +135,9 @@ export function createTrackedPimRequest(input: CreateTrackedRequestInput): Track
     now,
     input.scheduledStartAt
   );
+  // A slow submission can return after the continuation's requested start.
+  const status = input.action === "activate" && details.status === "active"
+    && Date.parse(input.scheduledStartAt || "") > Date.parse(requestedAt) ? "scheduled" : details.status;
   const base: TrackedPimRequest = {
     id: buildTrackedRequestId(input.item.type, requestId, input.tenantId || input.item.tenantId),
     requestId,
@@ -141,8 +148,8 @@ export function createTrackedPimRequest(input: CreateTrackedRequestInput): Track
     itemType: input.item.type,
     scopeLabel: input.item.scopeLabel,
     principalId: input.item.principalId,
-    tenantId: input.tenantId,
-    status: details.status,
+    tenantId: input.tenantId || input.item.tenantId,
+    status,
     rawStatus: details.rawStatus,
     requestedAt,
     updatedAt: new Date(now).toISOString(),
@@ -159,8 +166,8 @@ export function createTrackedPimRequest(input: CreateTrackedRequestInput): Track
     approvalId: details.approvalId,
     targetScheduleId: details.targetScheduleId || (input.action === "deactivate" ? input.item.assignmentScheduleId : undefined),
     checkCount: 0,
-    nextCheckAt: shouldContinueTracking(details.status, details.activeUntil)
-      ? new Date(now + getRequestPollDelayMs(0)).toISOString()
+    nextCheckAt: shouldContinueTracking(status, details.activeUntil)
+      ? nextRequestCheck(status, details.activeFrom, 0, now)
       : undefined
   };
 
@@ -195,6 +202,33 @@ export function upsertTrackedRequests(
   });
 }
 
+type GraphRequestPayload = Record<string, unknown>;
+
+// For one due request, avoid paging through the user's entire request history.
+// Retain the current-user collection for batches and for tenants where an
+// individual request isn't visible by ID yet. Never bypass a throttle delay.
+export async function readGraphTrackingPayloads(
+  requests: TrackedPimRequest[],
+  fetchOne: (request: TrackedPimRequest) => Promise<GraphRequestPayload>,
+  fetchCollection: () => Promise<GraphRequestPayload[]>
+): Promise<GraphRequestPayload[]> {
+  if (!requests.length) return [];
+  if (requests.length === 1) {
+    const request = requests[0];
+    try {
+      const payload = await fetchOne(request);
+      if (typeof payload?.id === "string" && payload.id.toLowerCase() === request.requestId.toLowerCase()
+        && typeof payload.status === "string" && payload.status.trim()
+        && (!payload.principalId || normalizeIdentifier(stringValue(payload.principalId)) === normalizeIdentifier(request.principalId))) {
+        return [payload];
+      }
+    } catch (error) {
+      if (!(error instanceof MicrosoftApiError) || error.retryAfter || ![403, 404].includes(error.status)) throw error;
+    }
+  }
+  return fetchCollection();
+}
+
 export function updateTrackedRequestFromPayload(
   request: TrackedPimRequest,
   payload: unknown,
@@ -215,21 +249,30 @@ export function updateTrackedRequestFromPayload(
     return { ...request, lastCheckedAt: new Date(now).toISOString(), nextCheckAt: undefined, lastError: undefined };
   }
   const checkCount = request.checkCount + 1;
-  const status = details.status;
+  // The request can be Granted long before Microsoft creates an assignment.
+  // Keep the schedule as the source of truth across restarts and stale reads.
+  // Only reconcileTrackedRequestWithActiveAssignments can confirm its start.
+  const activeFrom = details.hasActiveFrom ? details.activeFrom : request.activeFrom;
+  const delayedStart = request.action === "activate" && request.status !== "active"
+    && Date.parse(activeFrom || "") > Date.parse(request.requestedAt) + 1_000;
+  const needsConfirmation = (request.status === "scheduled" && ["active", "provisioning", "submitted"].includes(details.status))
+    || (delayedStart && details.status === "active");
+  const status = needsConfirmation ? "scheduled" : details.status;
   const canContinue = shouldContinueTracking(status, details.activeUntil || request.activeUntil)
-    && now - Date.parse(request.requestedAt) < REQUEST_TRACKING_TTL_MS;
+    && !trackingDeadlinePassed(request, now);
+  const timedOut = !canContinue && (isTrackedRequestPendingStatus(status) || status === "scheduled");
   return sanitizeTrackedRequest({
     ...request,
-    status: canContinue || !isTrackedRequestPendingStatus(status) ? status : "statusUnavailable",
+    status: timedOut ? "statusUnavailable" : status,
     rawStatus: details.rawStatus || request.rawStatus,
     updatedAt: new Date(now).toISOString(),
     completedAt: details.completedAt || request.completedAt,
     activeUntil: details.hasActiveUntil ? details.activeUntil : request.activeUntil,
-    activeFrom: details.hasActiveFrom ? details.activeFrom : request.activeFrom,
+    activeFrom,
     approvalId: details.approvalId || request.approvalId,
     targetScheduleId: details.targetScheduleId || request.targetScheduleId,
     lastCheckedAt: new Date(now).toISOString(),
-    nextCheckAt: canContinue ? new Date(now + getRequestPollDelayMs(checkCount)).toISOString() : undefined,
+    nextCheckAt: canContinue ? nextRequestCheck(status, activeFrom, checkCount, now) : undefined,
     checkCount,
     lastError: undefined,
     notifiedStatus: status === request.status ? request.notifiedStatus : undefined
@@ -310,6 +353,7 @@ function isNewActiveAssignmentForRequest(request: TrackedPimRequest, item: Activ
 export function mergeTrackedRequestCheck(current: TrackedPimRequest, update: TrackedPimRequest): TrackedPimRequest {
   if (current.id !== update.id || current.tenantId !== update.tenantId || current.principalId !== update.principalId
     || Date.parse(current.updatedAt) > Date.parse(update.updatedAt)) return current;
+  if (isEndedActivationRequestStatus(current.status) && !isEndedActivationRequestStatus(update.status)) return current;
   if (current.action === "activate" && ["active", "expired"].includes(current.status) && current.activeUntil
     && ["submitted", "pendingApproval", "provisioning", "scheduled"].includes(update.status)) return current;
   return { ...current, ...update };
@@ -323,7 +367,7 @@ export function markTrackedRequestCheckFailure(
 ): TrackedPimRequest {
   const isWaiting = options.waitingForAccess || options.waitingForVisibility;
   const checkCount = isWaiting ? request.checkCount : request.checkCount + 1;
-  const trackingExpired = now - Date.parse(request.requestedAt) >= REQUEST_TRACKING_TTL_MS;
+  const trackingExpired = trackingDeadlinePassed(request, now);
   const nextDelay = options.waitingForAccess
     ? ACCESS_RETRY_DELAY_MS
     : options.waitingForVisibility
@@ -352,7 +396,7 @@ export function getDueTrackedRequests(
         return false;
       }
       if (requestedIds) return true;
-      return isTrackedRequestPending(request) && (!request.nextCheckAt || Date.parse(request.nextCheckAt) <= now);
+      return isTrackedRequestPending(request, now) && getTrackedRequestUrgency(request, now) <= now;
     })
     .sort((left, right) => getTrackedRequestUrgency(left, now) - getTrackedRequestUrgency(right, now)
       || left.requestedAt.localeCompare(right.requestedAt)
@@ -367,17 +411,10 @@ export function getRequestTrackingMaintenanceTime(
   const now = options.now ?? Date.now();
   const candidates: number[] = [];
   for (const request of store.requests) {
-    if (isTrackedRequestPending(request)) {
-      const nextCheck = request.nextCheckAt ? Date.parse(request.nextCheckAt) : now;
-      if (Number.isFinite(nextCheck)) {
-        candidates.push(nextCheck);
-      }
-    }
-    if (request.status === "scheduled" && request.activeFrom) {
-      const activeFrom = Date.parse(request.activeFrom);
-      if (Number.isFinite(activeFrom) && activeFrom > now) {
-        candidates.push(activeFrom);
-      }
+    if (isTrackedRequestPending(request, now)) {
+      candidates.push(getTrackedRequestUrgency(request, now));
+      const end = Date.parse(request.activeUntil || "");
+      if (request.status === "scheduled" && end > now) candidates.push(end);
     }
   }
   if (options.notificationsEnabled) {
@@ -399,7 +436,7 @@ export function getTrackedExpiryReminderDecision(
   reminderMinutes: number,
   now = Date.now()
 ): TrackedExpiryReminderDecision | undefined {
-  if (request.action !== "activate" || !request.activeUntil || request.expiryReminderSentAt) {
+  if (request.action !== "activate" || request.status === "scheduled" || !request.activeUntil || request.expiryReminderSentAt) {
     return undefined;
   }
   const activeUntil = Date.parse(request.activeUntil);
@@ -432,7 +469,7 @@ export function getNextTrackedExpiryReminderTime(
 ): number | undefined {
   const candidates: number[] = [];
   for (const request of store.requests) {
-    if (request.action !== "activate" || !request.activeUntil || request.expiryReminderSentAt) {
+    if (request.action !== "activate" || request.status === "scheduled" || !request.activeUntil || request.expiryReminderSentAt) {
       continue;
     }
     const activeUntil = Date.parse(request.activeUntil);
@@ -460,10 +497,8 @@ export function getNextTrackedExpiryReminderTime(
   return candidates.length ? Math.max(now + 1_000, Math.min(...candidates)) : undefined;
 }
 
-export function getPendingTrackedRequestCount(store: TrackedPimRequestStore): number {
-  return store.requests.filter((request) =>
-    isTrackedRequestPending(request) || getEffectiveTrackedRequestStatus(request) === "scheduled"
-  ).length;
+export function getPendingTrackedRequestCount(store: TrackedPimRequestStore, now = Date.now()): number {
+  return store.requests.filter((request) => isTrackedRequestPending(request, now)).length;
 }
 
 export function getTrackedRequestActiveCacheInvalidationTargets(
@@ -563,10 +598,10 @@ export function trackedRequestMatchesValidatedToken(
   });
 }
 
-export function isTrackedRequestPending(request: TrackedPimRequest): boolean {
-  const status = getEffectiveTrackedRequestStatus(request);
+export function isTrackedRequestPending(request: TrackedPimRequest, now = Date.now()): boolean {
+  const status = getEffectiveTrackedRequestStatus(request, now);
   return isTrackedRequestPendingStatus(status)
-    || status === "scheduled"
+    || status === "scheduled" || (request.status === "scheduled" && status === "statusUnavailable")
     || (status === "active" && !request.activeUntil);
 }
 
@@ -588,21 +623,22 @@ export function getEffectiveTrackedRequestStatus(
       return "scheduled";
     }
     const activeUntil = request.activeUntil ? Date.parse(request.activeUntil) : Number.NaN;
-    return Number.isFinite(activeUntil) && activeUntil <= now ? "expired" : "active";
+    if (Number.isFinite(activeUntil) && activeUntil <= now) return "expired";
+    return now < activeFrom + SCHEDULE_START_CONFIRMATION_MS ? "provisioning" : "statusUnavailable";
   }
-  if (request.status !== "active" || !request.activeUntil) {
+  if (request.status !== "active") {
     return request.status;
   }
   if (Number.isFinite(activeFrom) && activeFrom > now) {
     return "scheduled";
   }
-  const activeUntil = Date.parse(request.activeUntil);
+  const activeUntil = Date.parse(request.activeUntil || "");
   return Number.isFinite(activeUntil) && activeUntil <= now ? "expired" : request.status;
 }
 
 export function trackedRequestStatusLabel(status: TrackedPimRequestStatus): string {
   switch (status) {
-    case "pendingApproval": return "Pending approval";
+    case "pendingApproval": return "Awaiting approval";
     case "provisioning": return "Provisioning";
     case "scheduled": return "Scheduled";
     case "active": return "Active";
@@ -670,20 +706,46 @@ export function normalizeTrackedRequestStatus(
   return status;
 }
 
-export function getActivationRequestItemStatus(
-  rawStatus: string | undefined
-): "active" | "pendingApproval" | undefined {
-  if (!rawStatus?.trim()) {
-    return undefined;
+type PendingActivation = Pick<ActivationItem, "activeFrom" | "activeUntil" | "pendingApprovalRequestId"> & {
+  status: "pendingApproval" | "scheduled";
+};
+
+// Keep a local pending request visible even after its originating operation
+// has aged out of the popup journal. Never synthesize an active assignment.
+export function getTrackedActivationRowState(request: TrackedPimRequest, now = Date.now()): PendingActivation | undefined {
+  if (request.action !== "activate") return;
+  const status = getEffectiveTrackedRequestStatus(request, now);
+  if (status === "pendingApproval") return { status, pendingApprovalRequestId: request.requestId };
+  if ((request.status === "scheduled" || status === "scheduled") && request.activeFrom && status !== "expired") {
+    return { status: "scheduled", activeFrom: request.activeFrom, activeUntil: request.activeUntil,
+      pendingApprovalRequestId: request.requestId };
   }
-  const status = normalizeTrackedRequestStatus(rawStatus, "activate");
-  if (status === "active") {
-    return "active";
+}
+
+// Graph can mark a future self-activation Granted and even set completedDateTime
+// to its start while the assignment instance is still absent.
+export function getPendingActivationRequest(
+  request: DirectoryRoleApi | PimGroupApi, now = Date.now()
+): PendingActivation | undefined {
+  if (request.isValidationOnly || request.action?.replace(/\s+/g, "").toLowerCase() !== "selfactivate" || !request.status?.trim()) return;
+  const { status, activeFrom, activeUntil } = getRequestPayloadDetails(
+    request, "activate", request.createdDateTime || "", undefined, now
+  );
+  const requestId = sanitizeString(request.id?.replace(/[\u0000-\u001f\u007f]/g, ""), MAX_ID_LENGTH);
+  if (status === "pendingApproval") {
+    return { status, pendingApprovalRequestId: requestId };
   }
-  if (status === "submitted" || status === "pendingApproval" || status === "provisioning") {
-    return "pendingApproval";
+  const start = Date.parse(activeFrom || "");
+  const end = Date.parse(activeUntil || "");
+  if (end <= now || end <= start) return;
+  const scheduledInAdvance = start > Date.parse(request.createdDateTime || "") + 1_000;
+  const starting = scheduledInAdvance && now >= start && now < start + SCHEDULE_START_CONFIRMATION_MS;
+  if ((status === "scheduled" || status === "provisioning" || status === "active")
+    && (start > now || starting)) {
+    return { status: "scheduled", activeFrom, activeUntil, pendingApprovalRequestId: requestId };
   }
-  return undefined;
+  if (status === "submitted" || status === "provisioning") return { status: "pendingApproval" };
+  // Only an assignment instance can supply an actionable active row.
 }
 
 export function sanitizeTrackedRequestStore(value: unknown, now = Date.now()): TrackedPimRequestStore {
@@ -782,7 +844,7 @@ function sanitizeTrackedRequest(value: unknown, now = Date.now()): TrackedPimReq
     groupId: sanitizeString(value.groupId, MAX_ID_LENGTH),
     accessId: value.accessId === "member" || value.accessId === "owner" ? value.accessId : undefined,
     azureScope: sanitizeString(value.azureScope, MAX_SCOPE_LENGTH),
-    status,
+    status: status === "active" && activeFromMs > now ? "scheduled" : status,
     rawStatus: sanitizeString(value.rawStatus, 80),
     requestedAt,
     updatedAt,
@@ -833,6 +895,21 @@ export function trackedRequestMatchesActiveItem(request: TrackedPimRequest, item
   if (request.targetScheduleId && ![item.assignmentScheduleId, item.assignmentScheduleInstanceId]
     .some((id) => resourceIdentifiersMatch(request.targetScheduleId, id))) return false;
   return trackedRequestMatchesItem(request, item);
+}
+
+// Index by account and actual provider resource. Persisted row IDs may be
+// legacy, aliased or scoped to a different tenant.
+export function activationScopeKey(value: ActivationItem | TrackedPimRequest): string {
+  const identity = [normalizeIdentifier(value.tenantId), normalizeIdentifier(value.principalId)];
+  const type = "itemType" in value ? value.itemType : value.type;
+  if ("groupId" in value && type === "pimGroup") {
+    return JSON.stringify([...identity, type, normalizeIdentifier(value.groupId), value.accessId]);
+  }
+  const role = "roleDefinitionId" in value ? normalizeIdentifier(value.roleDefinitionId).split("/").filter(Boolean).at(-1) : "";
+  const scope = "itemType" in value
+    ? value.itemType === "directoryRole" ? value.directoryScopeId || "/" : value.azureScope
+    : value.type === "directoryRole" ? value.directoryScopeId : value.type === "azureRole" ? value.scope : "";
+  return JSON.stringify([...identity, type, role, normalizeResourcePath(scope || "")]);
 }
 
 export function trackedRequestMatchesItem(request: TrackedPimRequest, item: ActivationItem): boolean {
@@ -969,7 +1046,23 @@ function getRequestPollDelayMs(checkCount: number): number {
   return POLL_DELAYS_MS[Math.min(Math.max(0, checkCount), POLL_DELAYS_MS.length - 1)];
 }
 
+function trackingDeadlinePassed(request: TrackedPimRequest, now: number): boolean {
+  const start = request.status === "scheduled" && request.activeFrom ? request.activeFrom : request.requestedAt;
+  return now - Date.parse(start) >= REQUEST_TRACKING_TTL_MS;
+}
+
+function nextRequestCheck(status: TrackedPimRequestStatus, activeFrom: string | undefined, checkCount: number, now: number): string {
+  const start = Date.parse(activeFrom || "");
+  if (status === "scheduled" && activeFrom && start > now) return activeFrom;
+  const confirming = status === "scheduled" && now < start + SCHEDULE_START_CONFIRMATION_MS;
+  return new Date(now + getRequestPollDelayMs(confirming ? 0 : checkCount)).toISOString();
+}
+
 function getTrackedRequestUrgency(request: TrackedPimRequest, now: number): number {
+  if (request.status === "scheduled" && request.activeFrom) {
+    const start = Date.parse(request.activeFrom);
+    if (start > now || !request.lastCheckedAt || Date.parse(request.lastCheckedAt) < start) return start;
+  }
   const nextCheckAt = request.nextCheckAt ? Date.parse(request.nextCheckAt) : now;
   return Number.isFinite(nextCheckAt) ? nextCheckAt : now;
 }

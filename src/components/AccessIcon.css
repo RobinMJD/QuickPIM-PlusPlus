@@ -1,0 +1,38 @@
+.access-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  color: var(--symbol);
+  vertical-align: middle;
+  margin-inline-end: 4px;
+}
+
+.access-icon::before {
+  content: "";
+  width: 15px;
+  height: 15px;
+  background-color: currentColor;
+  mask: var(--symbol-image) center / contain no-repeat;
+}
+
+.access-icon-tile {
+  width: 34px;
+  height: 34px;
+  margin: 0;
+  border-radius: 9px;
+  background-color: color-mix(in srgb, currentColor 11%, transparent);
+}
+.access-icon-tile::before { width: 20px; height: 20px; }
+
+.access-icon-directoryRole { --symbol-image: url("/img/lucide/shield-user.svg"); --symbol: #2856b9; }
+.access-icon-pimGroup { --symbol-image: url("/img/lucide/users-round.svg"); --symbol: #7740b8; }
+.access-icon-azureRole { --symbol-image: url("/img/lucide/cloud.svg"); --symbol: #006f90; }
+
+body.dark-mode .access-icon-directoryRole { --symbol: #97baff; }
+body.dark-mode .access-icon-pimGroup { --symbol: #d3a6ff; }
+body.dark-mode .access-icon-azureRole { --symbol: #77dcf7; }
+
+@media (forced-colors: active) {
+  .access-icon::before { forced-color-adjust: none; background-color: CanvasText; }
+}

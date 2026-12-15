@@ -333,6 +333,7 @@ export function getActivationRequirements(items: ActivationItem[]) {
 
 export function tabLabel(tab: PopupTab): string {
   const labels: Record<PopupTab, string> = {
+    all: "All sources",
     directoryRole: "Entra Roles",
     pimGroup: "PIM Groups",
     azureRole: "Azure Roles",
@@ -387,6 +388,11 @@ export function mergeEligibleWithActive(
 }
 
 function isPreferredActiveOverlay(candidate: ActivationItem, current: ActivationItem): boolean {
+  if (candidate.status === "scheduled" && current.status === "scheduled") {
+    const difference = Date.parse(candidate.activeFrom || "") - Date.parse(current.activeFrom || "");
+    if (difference) return difference < 0;
+    return Boolean(candidate.pendingApprovalRequestId && !current.pendingApprovalRequestId);
+  }
   const candidatePriority = getActiveOverlayPriority(candidate);
   const currentPriority = getActiveOverlayPriority(current);
   if (candidatePriority !== currentPriority) {
@@ -399,7 +405,7 @@ function isPreferredActiveOverlay(candidate: ActivationItem, current: Activation
 
 function getActiveOverlayPriority(item: ActivationItem): number {
   if (item.status !== "active") {
-    return 0;
+    return item.status === "scheduled" ? 0 : -1;
   }
   const assignmentType = getEffectiveActiveAssignmentType(item);
   if (assignmentType === "activated") {
@@ -428,7 +434,7 @@ export function getDeactivatableItems(items: ActivationItem[], now = Date.now())
   });
 }
 
-export type QuickFilter = "active";
+export type QuickFilter = "active" | "pending";
 
 export interface RowActionState {
   mode?: PopupRequestMode;
@@ -461,6 +467,9 @@ export function getRowActionState(item: ActivationItem | undefined, now = Date.n
   }
   if (item.status === "pendingApproval") {
     return { selectable: false, reason: "This request is pending approval." };
+  }
+  if (item.status === "scheduled") {
+    return { selectable: false, reason: "This activation is scheduled. Access starts when Microsoft confirms the assignment." };
   }
   if (item.status === "active") {
     const activeUntil = item.activeUntil ? Date.parse(item.activeUntil) : Number.NaN;
@@ -520,20 +529,22 @@ export function getRowPolicySummary(item: ActivationItem): string[] {
 
 export function applyQuickFilters(
   items: ActivationItem[],
-  filters: QuickFilter[]
+  filters: QuickFilter[],
+  isPending: (item: ActivationItem) => boolean = (item) => item.status === "scheduled" || item.status === "pendingApproval"
 ): ActivationItem[] {
-  if (!filters.includes("active")) {
-    return items;
-  }
-  return items.filter((item) => item.status === "active" && getEffectiveActiveAssignmentType(item) === "activated");
+  if (!filters.length) return items;
+  return items.filter((item) =>
+    (filters.includes("active") && item.status === "active" && getEffectiveActiveAssignmentType(item) === "activated")
+    || (filters.includes("pending") && isPending(item)));
 }
 
 export function getBundlePreflight(
   bundle: QuickPimBundle,
   items: ActivationItem[],
-  justification: string
+  justification: string,
+  itemsById = buildActivationItemLookup(items),
+  unavailable: (item: ActivationItem) => boolean = () => false
 ): BundlePreflight {
-  const itemsById = buildActivationItemLookup(items);
   const readyItems: ActivationItem[] = [];
   let alreadyActiveCount = 0;
   let pendingApprovalCount = 0;
@@ -546,6 +557,10 @@ export function getBundlePreflight(
       missingCount += 1;
       continue;
     }
+    if (unavailable(item)) {
+      blockedCount += 1;
+      continue;
+    }
     if (item.status === "eligible") {
       readyItems.push(item);
       continue;
@@ -554,7 +569,7 @@ export function getBundlePreflight(
       alreadyActiveCount += 1;
       continue;
     }
-    if (item.status === "pendingApproval") {
+    if (item.status === "pendingApproval" || item.status === "scheduled") {
       pendingApprovalCount += 1;
       continue;
     }
@@ -656,6 +671,7 @@ export function getRemainingActivationTimeUpdateDelay(activeUntil: string | unde
 }
 
 export function getActivationStatusTitle(item: ActivationItem, now = Date.now()): string | undefined {
+  if (item.status === "scheduled") return getRowActionState(item, now).reason;
   if (item.status === "pendingApproval") {
     return item.activationRequirements?.approval
       ? "Activation request is waiting for approval."
@@ -703,8 +719,9 @@ export function shouldShowRemainingActivationTime(
 }
 
 export function formatActivationStatusLabel(status: ActivationStatus): string {
+  if (status === "scheduled") return "Scheduled";
   if (status === "pendingApproval") {
-    return "Pending approval";
+    return "Awaiting approval";
   }
   return status;
 }

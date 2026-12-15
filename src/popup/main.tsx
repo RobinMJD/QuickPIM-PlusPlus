@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { AccessIcon } from "../components/AccessIcon";
+import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "../styles.css";
+import "./popup.css";
 import {
   DEFAULT_ACTIVE_CACHE_TTL_MS,
   DEFAULT_ELIGIBLE_CACHE_TTL_MS,
@@ -55,7 +57,8 @@ import {
   SETTINGS_REVISION_KEY,
   addSavedJustification,
   buildFeatureCacheKey,
-  expandBundle,
+  MAX_FAVORITES,
+  MAX_SAVED_JUSTIFICATIONS,
   getAutoEnabledFeatures,
   getDisplayName,
   getEnabledRoleFeatures,
@@ -81,7 +84,7 @@ import {
   sanitizePortalRecoveryStatus
 } from "../lib/portalRecoveryTabs";
 import { isOperationTimeoutError } from "../lib/async";
-import { refreshTokenStatusFreshness } from "../lib/token";
+import { isTokenStatus, refreshTokenStatusFreshness } from "../lib/token";
 import { sendRuntimeMessage } from "../lib/runtimeMessaging";
 import { sanitizeErrorMessage } from "../lib/security";
 import {
@@ -103,13 +106,20 @@ import {
 } from "../lib/browserSync";
 import {
   buildSettingsExportFileName,
-  hasPortableSettingsData,
-  stringifySettingsBackup
+  hasMigrationData,
+  exportMigrationBackup
 } from "../lib/settingsBackup";
 import { RequestActivity, useRequestActivity } from "../components/RequestActivity";
-import { getRequestItemProgress, getRequestResultVisibleUntil, getRequestRowProgress, POPUP_RESULT_NOTICE_MS, type RequestProgressResolver } from "../lib/requestActivity";
+import { getRequestItemProgress, getRequestResultVisibleUntil, createRequestProgressIndex, POPUP_RESULT_NOTICE_MS } from "../lib/requestActivity";
 import { requestOperationMatchesIdentity } from "../lib/requestOperations";
-import { isEndedActivationRequestStatus, trackedRequestMatchesItem, trackedRequestStatusLabel } from "../lib/requestTracking";
+import {
+  isEndedActivationRequestStatus,
+  activationScopeKey,
+  getTrackedActivationRowState,
+  SCHEDULE_START_CONFIRMATION_MS,
+  trackedRequestMatchesItem,
+  trackedRequestStatusLabel
+} from "../lib/requestTracking";
 import { TOKEN_STORAGE_KEYS } from "../lib/tokenStorage";
 import type { QuickPimMessage } from "../lib/messages";
 import { RoleList, type ApprovalRefreshState } from "./RoleList";
@@ -124,6 +134,8 @@ import {
   type ProgressStepDefinition
 } from "../lib/progress";
 import {
+  MAX_SELECTED_IDS,
+  MAX_SEARCH_LENGTH,
   clearPopupDraft,
   hasPopupDraftContent,
   loadPopupDraft,
@@ -320,7 +332,23 @@ async function waitForManagedPortalRecovery(
 }
 
 function PopupApp() {
-  const [tab, setTab] = useState<PopupTab>("directoryRole");
+  const [tab, setTab] = useState<PopupTab>("all");
+  const [lastVerifiedAt, setLastVerifiedAt] = useState<Partial<Record<AccessSetupTarget, number>>>({});
+  const [unverifiedTargets, setUnverifiedTargets] = useState<AccessSetupTarget[]>([]);
+  const [replaceBundleId, setReplaceBundleId] = useState<string>();
+  const lastSource = useRef<PopupTab>("all");
+  const searchRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    const focusSearch = (event: KeyboardEvent) => {
+      if (event.key !== "/" || event.metaKey || event.ctrlKey || event.altKey || !searchRef.current
+          || (event.target instanceof HTMLElement && event.target.closest("input,textarea,select,[contenteditable]"))) return;
+      event.preventDefault();
+      searchRef.current.focus();
+      searchRef.current.select();
+    };
+    document.addEventListener("keydown", focusSearch);
+    return () => document.removeEventListener("keydown", focusSearch);
+  }, []);
   const [settings, setSettings] = useState<QuickPimSettings>(DEFAULT_SETTINGS);
   const [eligibleItems, setEligibleItems] = useState<ActivationItem[]>([]);
   const [activeItems, setActiveItems] = useState<ActivationItem[]>([]);
@@ -379,8 +407,20 @@ function PopupApp() {
   const activationRequestInFlight = useRef(false);
   const submissionIdRef = useRef<string | undefined>(undefined);
   const requestActivity = useRequestActivity();
-  const pendingApprovalRequests = useMemo(() => requestActivity.tracked.filter((request) =>
-    request.action === "activate" && request.status === "pendingApproval"), [requestActivity.tracked]);
+  const waitingByScope = useMemo(() => {
+    const now = Date.now();
+    const waiting = new Map<string, NonNullable<ReturnType<typeof getTrackedActivationRowState>>>();
+    for (const request of requestActivity.tracked) {
+      const state = getTrackedActivationRowState(request, now);
+      if (!state || !request.tenantId || !request.principalId) continue;
+      const key = activationScopeKey(request);
+      const previous = waiting.get(key);
+      if (!previous || (state.activeFrom && (!previous.activeFrom || state.activeFrom < previous.activeFrom))) {
+        waiting.set(key, state);
+      }
+    }
+    return waiting;
+  }, [requestActivity.tracked, requestActivity.clock]);
   const refreshedOperations = useRef(new Set<string>());
   const refreshedApprovals = useRef(new Map<string, TrackedPimRequestStatus | "checking">());
   const [approvalRefreshes, setApprovalRefreshes] = useState<Record<string, ApprovalRefreshState>>({});
@@ -388,7 +428,6 @@ function PopupApp() {
   const selectedIdsRef = useRef(selectedIds);
   const requestModeRef = useRef(requestMode);
   const selectionIdentityRef = useRef(selectionIdentity);
-  const restoredDraftSelectionNeedsValidation = useRef(false);
   const latestPopupDraft = useRef<PopupDraftInput | undefined>(undefined);
   const settingsMutationQueue = useRef<Promise<void>>(Promise.resolve());
   const settingsRef = useRef(settings);
@@ -446,6 +485,7 @@ function PopupApp() {
         const remaining = new Set([...selectedIds].filter((id) => !activationItemIdentitiesMatch(id, getActivationItemIdentity(entry.item))));
         setSelectedIds(remaining);
         if (!remaining.size) {
+          setJustification(""); setTicketSystem(""); setTicketNumber("");
           setRequestMode(undefined);
           setIsActivationReviewOpen(false);
           selectionIdentityRef.current = {};
@@ -561,32 +601,28 @@ function PopupApp() {
     expiredActivationRefreshTimers.current = {};
   }, []);
 
-  const displayItems = useMemo(
-    () => filterAssignedActiveItems(
+  const displayItems = useMemo(() => {
+    const rows = filterAssignedActiveItems(
       mergeEligibleWithActive(eligibleItems, activeItems, { includeActiveOnly: true }),
       settings.preferences.showAssignedRoles
-    ),
-    [activeItems, eligibleItems, settings.preferences.showAssignedRoles]
-  );
-  const activatableItemCount = useMemo(() => getActivatableItems(displayItems).length, [displayItems]);
+    );
+    // A locally tracked continuation can arrive before the Graph list refresh.
+    if (!waitingByScope.size) return rows;
+    return rows.map((item): ActivationItem => {
+      if (item.status !== "eligible" || !item.tenantId || !item.principalId) return item;
+      const state = waitingByScope.get(activationScopeKey(item));
+      return state ? { ...item, ...state } : item;
+    });
+  }, [activeItems, eligibleItems, settings.preferences.showAssignedRoles, waitingByScope]);
+  const eligibleCount = useMemo(() => getActivatableItems(displayItems).length, [displayItems]);
   const itemsById = useMemo(() => buildActivationItemLookup(displayItems), [displayItems]);
   const enabledFeatures = useMemo(() => new Set<QuickPimFeature>(settings.preferences.enabledFeatures || []), [settings.preferences.enabledFeatures]);
   const enabledRoleFeatures = useMemo(() => getEnabledRoleFeatures(settings), [settings.preferences.enabledFeatures]);
-  const itemTypesWithData = useMemo(() => new Set(displayItems.map((item) => item.type)), [displayItems]);
-  const roleTabs = useMemo<RoleTab[]>(
-    () =>
-      (["directoryRole", "pimGroup", "azureRole"] as RoleTab[]).filter(
-        (roleTab) => enabledFeatures.has(roleTab) && (isLoading || isRefreshing || itemTypesWithData.has(roleTab))
-      ),
-    [enabledFeatures, isLoading, isRefreshing, itemTypesWithData]
-  );
   const visibleTabs = useMemo<PopupTab[]>(() => {
-    const tabs: PopupTab[] = [...roleTabs];
-    if (enabledFeatures.has("bundles")) {
-      tabs.push("bundles");
-    }
+    const tabs: PopupTab[] = enabledRoleFeatures.length ? ["all", ...enabledRoleFeatures] : [];
+    if (enabledFeatures.has("bundles")) tabs.push("bundles");
     return tabs;
-  }, [enabledFeatures, roleTabs]);
+  }, [enabledFeatures, enabledRoleFeatures]);
   const favoriteIds = useMemo(
     () => new Set((settings.favoriteItemIds || []).map(normalizeActivationItemId)),
     [settings.favoriteItemIds]
@@ -631,22 +667,11 @@ function PopupApp() {
     chrome.storage.onChanged?.addListener(changed);
     return () => { disposed = true; revision++; clearTimeout(timer); chrome.storage.onChanged?.removeListener(changed); };
   }, [enabledRoleFeatures.join("|")]);
-  const requestRowProgress = useMemo(() => new Map(displayItems.map((item) =>
-    [item, getRequestRowProgress(requestActivity.operations, item, requestActivity.tracked)])), [displayItems, requestActivity.operations, requestActivity.tracked, requestActivity.clock]);
-  const requestProgressForItem = (item: ActivationItem) => requestRowProgress.has(item) ? requestRowProgress.get(item)
-    : getRequestRowProgress(requestActivity.operations, item, requestActivity.tracked);
-  const activityProgress: RequestProgressResolver = (operation, entry, tracked) => {
-    const item = displayItems.find((candidate) => activationItemIdentitiesMatch(candidate.id, entry.itemId)
-      && candidate.tenantId?.toLowerCase() === operation.tenantId?.toLowerCase()
-      && candidate.principalId?.toLowerCase() === operation.principalId?.toLowerCase());
-    const row = item ? requestProgressForItem(item) : undefined;
-    return row?.operationId === operation.id ? row : getRequestItemProgress(operation, entry, tracked);
-  };
-  const isRequestBusy = isActivating || requestActivity.operations.some((operation) => requestOperationMatchesIdentity(operation, identityContext)
-    && operation.items?.some((item) => {
-      const progress = getRequestItemProgress(operation, item, requestActivity.tracked);
-      return progress.pending && !["Awaiting approval", "Scheduled"].includes(progress.label) && !progress.label.startsWith("Waiting for Microsoft");
-    })) || displayItems.some((item) => requestProgressForItem(item)?.label.startsWith("Confirming"));
+  const requestIndex = useMemo(() => createRequestProgressIndex(requestActivity.operations, requestActivity.tracked, displayItems),
+    [displayItems, requestActivity.operations, requestActivity.tracked, requestActivity.clock]);
+  const requestProgressForItem = requestIndex.forItem;
+  const activityProgress = requestIndex.resolve;
+  const isRequestBusy = isActivating || requestIndex.isBusy(identityContext);
   const accessSourceStatuses = useMemo(
     () => getPopupAccessSourceStatuses(enabledRoleFeatures, tokenStatus, accessCapabilities),
     [accessCapabilities, enabledRoleFeatures.join("|"), tokenStatus]
@@ -746,6 +771,7 @@ function PopupApp() {
           draftSaveTimer.current = undefined;
         }
         setRequestMode(undefined);
+        setJustification(""); setTicketSystem(""); setTicketNumber("");
         setIsActivationReviewOpen(false);
         selectionIdentityRef.current = {};
         setSelectionIdentity({});
@@ -762,26 +788,6 @@ function PopupApp() {
       return;
     }
     const storedIdentity = selectionIdentityRef.current;
-    const legacyDraftWithoutIdentity = restoredDraftSelectionNeedsValidation.current
-      && !storedIdentity.tenantId
-      && !storedIdentity.principalId;
-    const legacySelectionItems = legacyDraftWithoutIdentity
-      ? [...selectedIds].map((id) => getItemByPersistedId(itemsById, id))
-      : [];
-    const canBindLegacyDraftToCurrentIdentity = legacyDraftWithoutIdentity
-      && legacySelectionItems.length === selectedIds.size
-      && legacySelectionItems.every((item) => {
-        if (!item) {
-          return false;
-        }
-        const hasTenantEvidence = Boolean(item.tenantId && identityContext.tenantId);
-        const hasPrincipalEvidence = Boolean(item.principalId && identityContext.principalId);
-        const tenantMatches = !hasTenantEvidence
-          || item.tenantId!.toLowerCase() === identityContext.tenantId!.toLowerCase();
-        const principalMatches = !hasPrincipalEvidence
-          || item.principalId!.toLowerCase() === identityContext.principalId!.toLowerCase();
-        return (hasTenantEvidence || hasPrincipalEvidence) && tenantMatches && principalMatches;
-      });
     const tenantMismatch = Boolean(
       storedIdentity.tenantId
       && identityContext.tenantId
@@ -792,19 +798,7 @@ function PopupApp() {
       && identityContext.principalId
       && storedIdentity.principalId.toLowerCase() !== identityContext.principalId.toLowerCase()
     );
-    restoredDraftSelectionNeedsValidation.current = false;
-    if (canBindLegacyDraftToCurrentIdentity) {
-      const reboundIdentity = {
-        tenantId: identityContext.tenantId,
-        principalId: identityContext.principalId
-      };
-      selectionIdentityRef.current = reboundIdentity;
-      setSelectionIdentity(reboundIdentity);
-      return;
-    }
-    if (!legacyDraftWithoutIdentity && !tenantMismatch && !principalMismatch) {
-      return;
-    }
+    if (!tenantMismatch && !principalMismatch) return;
 
     selectedIdsRef.current = new Set();
     requestModeRef.current = undefined;
@@ -838,10 +832,10 @@ function PopupApp() {
   ]);
 
   useEffect(() => {
-    if (visibleTabs.length && !visibleTabs.includes(tab)) {
+    if (hasActivationDataLoaded && visibleTabs.length && !visibleTabs.includes(tab)) {
       setTab(visibleTabs[0]);
     }
-  }, [tab, visibleTabs]);
+  }, [tab, visibleTabs, hasActivationDataLoaded]);
 
   useEffect(() => {
     if (hasActivationDataLoaded && !selectedIds.size) {
@@ -933,18 +927,51 @@ function PopupApp() {
   }, [requestActivity.operations, requestActivity.tracked, hasActivationDataLoaded, identityContext.tenantId, identityContext.principalId]);
 
   function getApprovalRequestId(item: ActivationItem): string | undefined {
-    const progress = requestProgressForItem(item);
-    if (progress?.status === "pendingApproval") {
-      return pendingApprovalRequests.find((request) => request.id === progress.trackedId
-        && trackedRequestMatchesItem(request, item))?.requestId;
+    if (item.status === "active") return undefined;
+    if (item.status === "scheduled" || item.status === "pendingApproval") {
+      return item.pendingApprovalRequestId || waitingByScope.get(activationScopeKey(item))?.pendingApprovalRequestId;
     }
-    if (item.status === "active" || progress) return undefined;
-    return item.pendingApprovalRequestId || pendingApprovalRequests.find((request) => trackedRequestMatchesItem(request, item))?.requestId;
+    return undefined;
   }
 
   function approvalRefreshKey(item: ActivationItem): string {
     return JSON.stringify([getActivationItemIdentity(item), item.principalId.toLowerCase()]);
   }
+
+  const checkScheduledStart = useEffectEvent((item: ActivationItem, deadline: number) => {
+    if (item.pendingApprovalRequestId && Date.now() < deadline) {
+      void checkApprovalStatus(item, item.pendingApprovalRequestId);
+    } else {
+      queueExpiredActivationRefresh(item);
+    }
+  });
+
+  useEffect(() => {
+    // Use absolute deadlines so re-renders never restart the wait or cause
+    // continuous polling. Hidden tabs and filtered rows share this check.
+    const timers: number[] = [];
+    for (const item of displayItems) {
+      if (item.status !== "scheduled" || !item.activeFrom) continue;
+      const start = Date.parse(item.activeFrom);
+      if (!Number.isFinite(start)) continue;
+      const deadline = start + SCHEDULE_START_CONFIRMATION_MS;
+      const checks = item.pendingApprovalRequestId
+        ? [start + 500, start + 15_000, start + 45_000, deadline]
+        : [start + 500, deadline];
+      const scheduleCheck = () => {
+        const now = Date.now();
+        const due = checks.find((time) => time > now);
+        if (!due) return;
+        const delay = Math.min(due - now, 2_147_000_000);
+        timers.push(window.setTimeout(() => {
+          if (Date.now() >= due) checkScheduledStart(item, deadline);
+          scheduleCheck();
+        }, delay));
+      };
+      scheduleCheck();
+    }
+    return () => timers.forEach((timer) => window.clearTimeout(timer));
+  }, [displayItems]);
 
   async function checkApprovalStatus(item: ActivationItem, requestId: string): Promise<void> {
     const key = approvalRefreshKey(item);
@@ -960,16 +987,18 @@ function PopupApp() {
     setApprovalRefreshes((current) => ({ ...current, [key]: { requestId, checking: true } }));
     try {
       const result = await sendMessage<ApprovalStatusResult>({
-        action: "refreshApprovalStatus", requestId, item: { ...item, status: "pendingApproval", raw: undefined }
-      }, { timeoutMs: 30_000, timeoutMessage: "This approval check timed out. Try again." });
+        action: "refreshApprovalStatus", requestId,
+        item: { ...item, status: item.status === "scheduled" ? "scheduled" : "pendingApproval", raw: undefined }
+      }, { timeoutMs: 30_000, timeoutMessage: "This status check timed out. Try again." });
       if (tracked) refreshedApprovals.current.set(tracked.id, result.status);
       if (!isSameAccount()) return;
-      if (result.activeItem || isEndedActivationRequestStatus(result.status)) {
-        setActiveItems((current) => replaceApprovalOverlay(current, { ...item, pendingApprovalRequestId: requestId }, result.activeItem));
+      const replacement = result.activeItem || result.pendingItem;
+      if (replacement || isEndedActivationRequestStatus(result.status)) {
+        setActiveItems((current) => replaceApprovalOverlay(current, { ...item, pendingApprovalRequestId: requestId }, replacement));
       }
       setApprovalRefreshes((current) => ({ ...current, [key]: {
         requestId, checking: false,
-        message: result.activeItem ? undefined : result.status === "pendingApproval" ? "Still awaiting approval."
+        message: replacement ? undefined : result.status === "pendingApproval" ? "Still awaiting approval."
           : result.status === "active" ? "Approved. Waiting for the active assignment."
             : `Request status: ${trackedRequestStatusLabel(result.status)}.`
       } }));
@@ -987,17 +1016,33 @@ function PopupApp() {
     }
   }
 
-  const visibleEligibleItems = useMemo(() => {
+  // Search and filter preserve ordering. Resolve sort keys once for this data snapshot.
+  const sortedItems = useMemo(() => sortItems(displayItems, settings, sortMode, referenceData, sortDirection),
+    [displayItems, settings, sortMode, referenceData, sortDirection]);
+  const searchableItems = useMemo(() => sortedItems.map((item) => ({
+    item,
+    text: [getDisplayName(item, settings, referenceData), item.sourceName, item.displayName,
+      getScopeLabel(item, referenceData), item.scopeLabel, item.sourceScopeLabel,
+      item.type === "directoryRole" ? item.directoryScopeId : item.type === "azureRole" ? item.scope : item.groupId]
+      .join("\n").toLowerCase()
+  })), [sortedItems, settings, referenceData]);
+  const { visibleEligibleItems, pendingCount } = useMemo(() => {
     const term = search.trim().toLowerCase();
-    const filtered = displayItems.filter((item) => {
-      const matchesType = item.type === tab;
-      const name = getDisplayName(item, settings, referenceData).toLowerCase();
-      const scope = getScopeLabel(item, referenceData).toLowerCase();
-      return matchesType && (!term || name.includes(term) || scope.includes(term));
-    });
-    const quickFiltered = applyQuickFilters(filtered, [...quickFilters]);
-    return sortItems(quickFiltered, settings, sortMode, referenceData, sortDirection);
-  }, [displayItems, quickFilters, referenceData, search, settings, sortDirection, sortMode, tab]);
+    const matching = searchableItems.filter(({ item, text }) =>
+      (tab === "all" || item.type === tab) && (!term || text.includes(term))).map(({ item }) => item);
+    const pending = new Set(matching.filter((item) => item.status === "scheduled" || item.status === "pendingApproval"
+      || requestProgressForItem(item)?.pending));
+    const filtered = applyQuickFilters(matching, [...quickFilters], (item) => pending.has(item));
+    return {
+      visibleEligibleItems: filtered,
+      pendingCount: pending.size
+    };
+  }, [searchableItems, quickFilters, search, tab, requestProgressForItem]);
+
+  const accessListRef = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    if (accessListRef.current) accessListRef.current.scrollTop = 0;
+  }, [tab, search, quickFilters, sortMode, sortDirection]);
 
   function toggleQuickFilter(filter: QuickFilter) {
     setQuickFilters((current) => {
@@ -1038,17 +1083,22 @@ function PopupApp() {
         setSortMode(draft.sortMode);
         setSortDirection(draft.sortDirection);
         setQuickFilters(new Set(draft.quickFilters));
-        setSelectedIds(new Set(draft.selectedIds));
+        // An identical role or group can be eligible for multiple accounts.
+        // Never infer the original owner from today's matching access rows.
+        if (draft.selectedIds.length && !(draft.tenantId && draft.principalId)) {
+          setDraftStorageError("The saved request was cleared because its Microsoft account could not be verified. Select your access again.");
+        } else {
+          setSelectedIds(new Set(draft.selectedIds));
+          setJustification(draft.justification);
+          setTicketSystem(draft.ticketSystem);
+          setTicketNumber(draft.ticketNumber);
+          setIsActivationReviewOpen(draft.isActivationReviewOpen);
+          setRequestMode(draft.requestMode);
+          const restoredIdentity = { tenantId: draft.tenantId, principalId: draft.principalId };
+          selectionIdentityRef.current = restoredIdentity;
+          setSelectionIdentity(restoredIdentity);
+        }
         setDurationHours(draft.durationHours);
-        setJustification(draft.justification);
-        setTicketSystem(draft.ticketSystem);
-        setTicketNumber(draft.ticketNumber);
-        setIsActivationReviewOpen(draft.isActivationReviewOpen);
-        setRequestMode(draft.requestMode);
-        const restoredIdentity = { tenantId: draft.tenantId, principalId: draft.principalId };
-        selectionIdentityRef.current = restoredIdentity;
-        setSelectionIdentity(restoredIdentity);
-        restoredDraftSelectionNeedsValidation.current = Boolean(draft.selectedIds.length);
         setHasRestoredPopupDraft(true);
       }
       setIsPopupDraftReady(true);
@@ -1070,7 +1120,7 @@ function PopupApp() {
     setDistributionInfo(distribution);
     if (distribution.blockedInEdge) {
       const loadedSettings = await reloadSettingsSnapshot();
-      setPortableDataAvailable(hasPortableSettingsData(loadedSettings));
+      setPortableDataAvailable(await hasMigrationData(loadedSettings));
       setIsLoading(false);
       setIsPopupDraftReady(true);
       return;
@@ -1120,8 +1170,12 @@ function PopupApp() {
     };
   }
 
-  async function flushPopupDraft(overrides: Partial<PopupDraftInput> = {}) {
-    if (!isPopupDraftReady) return;
+  async function flushPopupDraft(overrides: Partial<PopupDraftInput> = {}): Promise<boolean> {
+    if (!isPopupDraftReady) {
+      if (!selectedIds.size) return true;
+      setDraftStorageError("This request is unsaved. Keep the popup open or clear your selection before leaving.");
+      return false;
+    }
     if (draftSaveTimer.current) {
       clearTimeout(draftSaveTimer.current);
       draftSaveTimer.current = undefined;
@@ -1135,8 +1189,11 @@ function PopupApp() {
         latestPopupDraft.current = undefined;
         await clearPopupDraft();
       }
+      setDraftStorageError("");
+      return true;
     } catch {
       setDraftStorageError("Your draft could not be saved. Keep this popup open to avoid losing changes.");
+      return false;
     }
   }
 
@@ -1153,7 +1210,6 @@ function PopupApp() {
     setRequestMode(undefined);
     selectionIdentityRef.current = {};
     setSelectionIdentity({});
-    restoredDraftSelectionNeedsValidation.current = false;
     setActivationFailureNotice(null);
     setError("");
     latestPopupDraft.current = undefined;
@@ -1289,6 +1345,22 @@ function PopupApp() {
       setReferenceData(loadedReferenceData);
       setAccessCapabilities(buildAccessCapabilityItems(loadedTokens, currentCache, enabledRoleFeatures));
       const initialCacheView = getActivationCacheView(currentCache, loadedTokens, enabledRoleFeatures, now);
+      const publishVerifiedTimes = (cache: QuickPimDataCache, keys: Partial<Record<AccessSetupTarget, string>>) => {
+        setLastVerifiedAt(Object.fromEntries(enabledRoleFeatures.flatMap((target) => {
+          const entry = cache.activeByTarget?.[target];
+          return entry?.fetchedAt && entry.cacheKey === keys[target] ? [[target, entry.fetchedAt]] : [];
+        })));
+      };
+      const currentKeys = buildTargetCacheKeys(loadedTokens, enabledRoleFeatures);
+      publishVerifiedTimes(currentCache, currentKeys);
+      setUnverifiedTargets((previous) => enabledRoleFeatures.filter((target) => {
+        if (!refreshTargets.includes(target)) return previous.includes(target);
+        if (currentKeys[target]?.endsWith(":missing")) return false;
+        return [currentCache.eligibleByTarget?.[target], currentCache.activeByTarget?.[target]].some((entry) =>
+          entry && entry.cacheKey === currentKeys[target] && entry.errors.length
+          && (entry.truncated || (entry.refreshStartedAt ?? 0) >= entry.fetchedAt)
+        );
+      }));
       markActivationTargetsResolved(
         buildTokenCacheKey(loadedTokens),
         (["directoryRole", "pimGroup", "azureRole"] as AccessSetupTarget[]).filter((target) =>
@@ -1514,7 +1586,7 @@ function PopupApp() {
           if (!isCurrentRun()) {
             return;
           }
-          progressiveTokens = tokenRefresh.tokenStatus;
+          if (isTokenStatus(tokenRefresh?.tokenStatus)) progressiveTokens = tokenRefresh.tokenStatus;
           publishTokenStatus(progressiveTokens);
           setAccessCapabilities(buildAccessCapabilityItems(progressiveTokens, currentCache, enabledRoleFeatures));
           currentCacheView = getActivationCacheView(currentCache, progressiveTokens, enabledRoleFeatures, Date.now());
@@ -1562,19 +1634,24 @@ function PopupApp() {
       const activeResultsByTarget: Partial<Record<AccessSetupTarget, ActivationSnapshot["active"]>> = {};
       const successfulRefreshTargets = new Set<AccessSetupTarget>();
       const transportErrors: string[] = [];
-      const cachePersistence: Promise<void>[] = [];
+      const markVerification = (target: AccessSetupTarget, verified: boolean) => {
+        setUnverifiedTargets((previous) => verified
+          ? previous.filter((entry) => entry !== target)
+          : previous.includes(target) ? previous : [...previous, target]);
+      };
       let completedTargets = 0;
 
       await Promise.all(staleTargets.map(async (target) => {
         let targetSucceeded = false;
         try {
-          const snapshot = await fetchActivationSnapshot([target]);
+          const mode = !options.force ? "stale" : options.suppressMessage ? "status" : "all";
+          const snapshot = await fetchActivationSnapshot([target], mode);
           if (!isCurrentRun()) {
             return;
           }
 
           const fetchedAt = Date.now();
-          progressiveTokens = snapshot.tokenStatus || progressiveTokens;
+          if (isTokenStatus(snapshot.tokenStatus)) progressiveTokens = snapshot.tokenStatus;
           const targetCacheKeys = buildTargetCacheKeys(progressiveTokens, enabledRoleFeatures);
           const eligibleResult = snapshot.eligibleByTarget?.[target]
             || splitActivationResultByTarget(snapshot.eligible, [target])[target]
@@ -1584,24 +1661,34 @@ function PopupApp() {
             || { items: [], errors: [] };
           eligibleResultsByTarget[target] = eligibleResult;
           activeResultsByTarget[target] = activeResult;
-          progressiveCache = updateCacheFromTargetResults(
-            progressiveCache,
-            "eligible",
-            [target],
-            { [target]: eligibleResult },
-            fetchedAt,
-            targetCacheKeys,
-            refreshStartedAt
-          );
-          progressiveCache = updateCacheFromTargetResults(
-            progressiveCache,
-            "active",
-            [target],
-            { [target]: activeResult },
-            fetchedAt,
-            targetCacheKeys,
-            refreshStartedAt
-          );
+          const revision = snapshot.refreshed?.[target];
+          const readCommittedSource = async () => {
+            if (revision) {
+              // Include any newer row checks that landed during list or policy reads.
+              progressiveCache = await loadDataCache();
+              for (const [entry, result] of [
+                [progressiveCache.eligibleByTarget?.[target], eligibleResult],
+                [progressiveCache.activeByTarget?.[target], activeResult]
+              ] as const) {
+                if (entry?.cacheKey === targetCacheKeys[target] && entry?.errors.length
+                  && (entry.truncated || (entry.refreshStartedAt ?? 0) > revision.startedAt)) {
+                  result.errors = entry.errors;
+                }
+              }
+              return;
+            }
+            // Compatibility with a worker still running the previous release.
+            progressiveCache = updateCacheFromTargetResults(
+              progressiveCache, "eligible", [target], { [target]: eligibleResult }, fetchedAt, targetCacheKeys, refreshStartedAt
+            );
+            progressiveCache = updateCacheFromTargetResults(
+              progressiveCache, "active", [target], { [target]: activeResult }, fetchedAt, targetCacheKeys, refreshStartedAt
+            );
+            await saveDataCache(progressiveCache);
+          };
+          await readCommittedSource();
+          if (!isCurrentRun()) return;
+          publishVerifiedTimes(progressiveCache, targetCacheKeys);
           progressiveReferenceData = learnReferenceDataFromItems(
             progressiveReferenceData,
             [...eligibleResult.items, ...activeResult.items]
@@ -1620,8 +1707,8 @@ function PopupApp() {
             progressiveView.eligible,
             progressiveView.active
           );
-          cachePersistence.push(saveDataCache(progressiveCache));
           targetSucceeded = !eligibleResult.errors.length && !activeResult.errors.length;
+          markVerification(target, targetSucceeded || Boolean(targetCacheKeys[target]?.endsWith(":missing")));
           if (targetSucceeded) {
             successfulRefreshTargets.add(target);
             markActivationTargetsResolved(buildTokenCacheKey(progressiveTokens), [target]);
@@ -1630,28 +1717,12 @@ function PopupApp() {
             setIsLoading(false);
           }
 
-          const policyCandidates = getUniquePolicyCandidates([...eligibleResult.items, ...activeResult.items]);
-          if (targetSucceeded && policyCandidates.some((item) => item.activationPolicyState === "pending")) {
+          const policyCandidates = getUniquePolicyCandidates(eligibleResult.items.filter((item) => item.activationPolicyState === "pending"));
+          if (targetSucceeded && revision?.eligible !== false && policyCandidates.length) {
             showProgressStep(sourceProgressStep, `${tabLabel(target)} ready; checking activation policy`);
-            const persistPolicyResult = () => {
-              progressiveCache = updateCacheFromTargetResults(
-                progressiveCache,
-                "eligible",
-                [target],
-                { [target]: eligibleResult },
-                fetchedAt,
-                targetCacheKeys,
-                refreshStartedAt
-              );
-              progressiveCache = updateCacheFromTargetResults(
-                progressiveCache,
-                "active",
-                [target],
-                { [target]: activeResult },
-                fetchedAt,
-                targetCacheKeys,
-                refreshStartedAt
-              );
+            const persistPolicyResult = async () => {
+              await readCommittedSource();
+              if (!isCurrentRun()) return;
               const enrichedView = getActivationCacheView(progressiveCache, progressiveTokens, enabledRoleFeatures, Date.now());
               renderLoadedActivationData(
                 progressiveTokens,
@@ -1660,10 +1731,9 @@ function PopupApp() {
                 enrichedView.eligible,
                 enrichedView.active
               );
-              cachePersistence.push(saveDataCache(progressiveCache));
             };
             try {
-              const enriched = await enrichActivationPolicies(policyCandidates);
+              const enriched = await enrichActivationPolicies(policyCandidates, revision?.startedAt);
               if (!isCurrentRun()) return;
               eligibleResult.items = applyPolicyEnrichment(eligibleResult.items, enriched);
               activeResult.items = applyPolicyEnrichment(activeResult.items, enriched);
@@ -1677,18 +1747,25 @@ function PopupApp() {
                 : createPolicyDiagnostic(target, true);
               appendAccessDiagnostic(eligibleResult, diagnostic);
               appendAccessDiagnostic(activeResult, diagnostic);
-              persistPolicyResult();
             } catch (policyError) {
               if (!isCurrentRun()) return;
               const diagnostic = createPolicyDiagnostic(target, false, sanitizeErrorMessage(policyError));
               appendAccessDiagnostic(eligibleResult, diagnostic);
               appendAccessDiagnostic(activeResult, diagnostic);
               // Core role data remains usable for browsing. Selected items are revalidated before activation.
-              persistPolicyResult();
+            }
+            await persistPolicyResult();
+            if (isCurrentRun() && (eligibleResult.errors.length || activeResult.errors.length)) {
+              targetSucceeded = false;
+              successfulRefreshTargets.delete(target);
+              markVerification(target, false);
             }
           }
         } catch (targetError) {
           if (isCurrentRun()) {
+            targetSucceeded = false;
+            successfulRefreshTargets.delete(target);
+            markVerification(target, false);
             const detail = targetError instanceof Error ? targetError.message : String(targetError);
             transportErrors.push(`${tabLabel(target)}: ${detail}`);
           }
@@ -1716,12 +1793,8 @@ function PopupApp() {
       const allFeatureResultsResolved = enabledRoleFeatures.every((target) => {
         const eligibleResult = eligibleResultsByTarget[target];
         const activeResult = activeResultsByTarget[target];
-        const eligibleResolved = initialCacheView.eligibleCache[target]?.isUsable || Boolean(
-          eligibleResult && (!eligibleResult.errors.length || eligibleResult.diagnostics?.some((diagnostic) => diagnostic.success))
-        );
-        const activeResolved = initialCacheView.activeCache[target]?.isUsable || Boolean(
-          activeResult && (!activeResult.errors.length || activeResult.diagnostics?.some((diagnostic) => diagnostic.success))
-        );
+        const eligibleResolved = eligibleResult ? !eligibleResult.errors.length : initialCacheView.eligibleCache[target]?.isFresh;
+        const activeResolved = activeResult ? !activeResult.errors.length : initialCacheView.activeCache[target]?.isFresh;
         return Boolean(eligibleResolved && activeResolved);
       });
       if (!settingsBeforeAutoDetection.preferences.autoEnabledFeaturesInitialized && allFeatureResultsResolved) {
@@ -1754,9 +1827,7 @@ function PopupApp() {
       );
       setHasActivationDataLoaded(true);
       showProgressStep(saveProgressStep, "Saving refreshed data");
-      await Promise.all(cachePersistence);
       await Promise.all([
-        saveDataCache(progressiveCache),
         saveReferenceData(progressiveReferenceData),
         ...(nextSettings === settingsBeforeAutoDetection ? [] : [
           mutateSettingsViaBackground((latest) => latest.preferences.autoEnabledFeaturesInitialized ? latest : ({
@@ -1805,7 +1876,7 @@ function PopupApp() {
           setMessage("");
         }
         showProgressComplete(remainingAccessTargets.length ? "Available role data loaded" : "Refresh complete");
-        if (options.force && !loadErrors.length && !remainingAccessTargets.length) {
+        if (options.force && !loadErrors.length && !remainingAccessTargets.length && successfulRefreshTargets.size === staleTargets.length) {
           setRefreshSuccessKey(Date.now());
           refreshSuccessTimer.current = setTimeout(() => {
             setRefreshSuccessKey(0);
@@ -1926,11 +1997,15 @@ function PopupApp() {
     const item = getItemByPersistedId(itemsById, itemId);
     const itemMode = getRequestModeForItem(item);
     const currentMode = requestModeRef.current;
-    if (!item || !itemMode || (currentMode && currentMode !== itemMode)) return;
+    if (!item || (!selectedIdsRef.current.has(item.id) && isUnavailable(item)) || !itemMode || (currentMode && currentMode !== itemMode)) return;
     const next = new Set(selectedIdsRef.current);
     const selectedItemId = [...next].find((id) => activationItemIdentitiesMatch(id, item.id));
     if (selectedItemId) next.delete(selectedItemId);
     else {
+      if (next.size >= MAX_SELECTED_IDS) {
+        setError(`You can select up to ${MAX_SELECTED_IDS} items in one request.`);
+        return;
+      }
       const itemIdentity = {
         tenantId: item.tenantId || identityContext.tenantId,
         principalId: item.principalId || identityContext.principalId
@@ -1953,6 +2028,7 @@ function PopupApp() {
     }
     const nextMode = next.size ? currentMode || itemMode : undefined;
     if (!next.size) {
+      setJustification(""); setTicketSystem(""); setTicketNumber("");
       selectionIdentityRef.current = {};
       setSelectionIdentity({});
     }
@@ -1966,12 +2042,17 @@ function PopupApp() {
   async function toggleFavorite(itemId: string) {
     const canonicalId = normalizeActivationItemId(itemId);
     try {
-      await mutatePopupSettings((latest) => ({
+      await mutatePopupSettings((latest) => {
+        if (latest.favoriteItemIds.length >= MAX_FAVORITES && !latest.favoriteItemIds.some((id) => normalizeActivationItemId(id) === canonicalId)) {
+          throw new Error(`Remove a favorite before adding another. The limit is ${MAX_FAVORITES}.`);
+        }
+        return {
         ...latest,
         favoriteItemIds: latest.favoriteItemIds.some((id) => normalizeActivationItemId(id) === canonicalId)
           ? latest.favoriteItemIds.filter((id) => normalizeActivationItemId(id) !== canonicalId)
           : [canonicalId, ...latest.favoriteItemIds]
-      }));
+        };
+      });
     } catch (saveError) {
       setActivationFailureNotice(null);
       setError(saveError instanceof Error ? saveError.message : String(saveError));
@@ -1983,15 +2064,26 @@ function PopupApp() {
     setActivationFailureNotice(null);
   }
 
+  function isUnavailable(item: ActivationItem) {
+    return unverifiedTargets.includes(item.type) || identityContext.mismatch || Boolean(requestProgressForItem(item));
+  }
+
   async function submitRequest(request: Extract<QuickPimMessage, { action: "activateItems" | "deactivateItems" }>) {
     if (activationRequestInFlight.current) return;
+    if (identityContext.mismatch || request.items.some((item) => unverifiedTargets.includes(item.type))) {
+      setError("Verify the affected source and account before submitting.");
+      return;
+    }
     if (request.items.some((item) => requestProgressForItem(item))) {
       setError("A request for this item and scope is already in progress. You can request other items.");
       return;
     }
     activationRequestInFlight.current = true;
-    submissionIdRef.current = request.operationId;
-    latestPopupDraft.current = { ...buildCurrentPopupDraft(), submittedOperationId: request.operationId };
+    const directBundle = request.action === "activateItems" && Boolean(request.bundleName);
+    if (!directBundle) {
+      submissionIdRef.current = request.operationId;
+      latestPopupDraft.current = { ...buildCurrentPopupDraft(), submittedOperationId: request.operationId };
+    }
     setIsActivating(true);
     setError(""); setMessage(""); setActivationFailureNotice(null);
     try {
@@ -1999,6 +2091,10 @@ function PopupApp() {
         timeoutMs: 15_000,
         timeoutMessage: "The background handoff is taking longer than expected. Check Requests before retrying this item."
       });
+      if (directBundle) {
+        void requestActivity.reload();
+        return;
+      }
       // Only the submitted form is cleared. Background updates never edit a new draft.
       submissionIdRef.current = undefined;
       selectedIdsRef.current = new Set(); requestModeRef.current = undefined;
@@ -2022,11 +2118,11 @@ function PopupApp() {
     const selected = getActivatableItems(items);
     if (!selected.length) { setError("Select at least one eligible role or group."); return; }
     const requirements = getActivationRequirements(selected);
-    const reason = requirements.needsJustification ? bundle?.defaultJustification || justification : "";
+    const reason = requirements.needsJustification ? (bundle ? bundle.defaultJustification || "" : justification) : "";
     if (requirements.needsJustification && (!reason.trim() || getGenericJustificationWarning(reason))) {
       setError(getGenericJustificationWarning(reason) || "Enter a justification or choose a saved one."); return;
     }
-    const ticketInfo = requirements.needsTicket ? { ticketSystem: ticketSystem.trim(), ticketNumber: ticketNumber.trim() } : {};
+    const ticketInfo = requirements.needsTicket && !bundle ? { ticketSystem: ticketSystem.trim(), ticketNumber: ticketNumber.trim() } : {};
     if (requirements.needsTicket && (!ticketInfo.ticketSystem || !ticketInfo.ticketNumber)) {
       setError("Enter both the ticket system and ticket number required by the selected policy."); return;
     }
@@ -2049,32 +2145,45 @@ function PopupApp() {
       setError(genericJustificationWarning);
       return;
     }
-    await mutatePopupSettings((latest) => addSavedJustification(latest, justification));
+    try {
+      await mutatePopupSettings((latest) => {
+        if (latest.savedJustifications.length >= MAX_SAVED_JUSTIFICATIONS) throw new Error(`Remove a saved reason first. The limit is ${MAX_SAVED_JUSTIFICATIONS}.`);
+        return addSavedJustification(latest, justification);
+      });
+    } catch (error) {
+      setError(sanitizeErrorMessage(error));
+    }
   }
 
-  function useBundleDefaults(bundle: QuickPimBundle) {
-    const expansion = expandBundle(bundle, displayItems);
-    if (!expansion.items.length) return;
-    setRequestMode(expansion.items.length ? "activate" : undefined);
-    const bundleSelection = new Set(expansion.items.map((item) => item.id));
-    selectedIdsRef.current = bundleSelection;
-    setSelectedIds(bundleSelection);
-    const bundleIdentity = {
-      tenantId: expansion.items[0].tenantId || identityContext.tenantId,
-      principalId: expansion.items[0].principalId || identityContext.principalId
+  function useBundleDefaults(bundle: QuickPimBundle, ready: ActivationItem[], effectiveDuration?: number) {
+    if (!ready.length) return;
+    if (selectedIds.size && replaceBundleId !== bundle.id) {
+      setReplaceBundleId(bundle.id);
+      return;
+    }
+    setReplaceBundleId(undefined);
+    dismissRequestErrors();
+    requestModeRef.current = "activate";
+    setRequestMode("activate");
+    const selection = new Set(ready.map((item) => item.id));
+    selectedIdsRef.current = selection;
+    setSelectedIds(selection);
+    const identity = {
+      tenantId: ready[0].tenantId || identityContext.tenantId,
+      principalId: ready[0].principalId || identityContext.principalId
     };
-    selectionIdentityRef.current = bundleIdentity;
-    setSelectionIdentity(bundleIdentity);
-    if (expansion.durationHours) setDurationHours(expansion.durationHours);
-    if (expansion.justification) setJustification(expansion.justification);
+    selectionIdentityRef.current = identity;
+    setSelectionIdentity(identity);
+    setDurationHours(effectiveDuration ?? settings.preferences.defaultDurationHours);
+    setJustification(bundle.defaultJustification || "");
     setTicketSystem("");
     setTicketNumber("");
-    setIsActivationReviewOpen(false);
-    setTab(expansion.items[0].type);
+    setIsActivationReviewOpen(true);
+    setTab("all");
   }
 
   async function openPortalForTarget(target: PopupTab) {
-    await flushPopupDraft();
+    if (!await flushPopupDraft()) return;
     const url = getPortalUrlForTab(target);
     if (!url) return;
     await openPortalUrls([url]);
@@ -2083,7 +2192,7 @@ function PopupApp() {
   async function openPortalPagesForTargets(
     targets: AccessSetupTarget[]
   ): Promise<PortalRecoveryOpenResult> {
-    await flushPopupDraft();
+    if (!await flushPopupDraft()) throw new Error("Save or clear the request before opening Microsoft access.");
     return sendMessage<PortalRecoveryOpenResult>({ action: "openPortalRecoveryTabs", targets });
   }
 
@@ -2095,7 +2204,7 @@ function PopupApp() {
   }
 
   async function continueMicrosoftSignIn() {
-    await flushPopupDraft();
+    if (!await flushPopupDraft()) return;
     try {
       const result = await sendMessage<PortalRecoveryFocusResult>({ action: "focusPortalRecoveryTabs" });
       publishPortalRecoveryStatus(sanitizePortalRecoveryStatus(result?.status));
@@ -2123,8 +2232,8 @@ function PopupApp() {
     return results.filter(Boolean).length;
   }
 
-  async function openSettingsSection(section: "role-access" | "bundles" | "activation" | "sync") {
-    await flushPopupDraft();
+  async function openSettingsSection(section: "role-access" | "appearance" | "bundles" | "activation" | "sync" | "activity" | "overview") {
+    if (!await flushPopupDraft()) return;
     const url = chrome.runtime.getURL(`settings.html#${section}`);
     if (chrome.tabs?.create) {
       void chrome.tabs.create({ url });
@@ -2144,8 +2253,8 @@ function PopupApp() {
     }));
   }
 
-  function downloadPortableData() {
-    const blob = new Blob([stringifySettingsBackup(settings)], { type: "application/json" });
+  async function downloadPortableData() {
+    const blob = new Blob([await exportMigrationBackup(settings)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -2168,7 +2277,18 @@ function PopupApp() {
   }
 
   const activeTabIsVisible = visibleTabs.includes(tab);
-  const currentRoleTab = activeTabIsVisible && roleTabs.includes(tab as RoleTab) ? tab as RoleTab : undefined;
+  const currentRoleTab = activeTabIsVisible && tab !== "bundles" ? tab : undefined;
+  const identityVerified = !identityContext.mismatch && Boolean(selectionIdentity.tenantId && selectionIdentity.principalId
+    && selectionIdentity.tenantId.toLowerCase() === identityContext.tenantId?.toLowerCase()
+    && selectionIdentity.principalId.toLowerCase() === identityContext.principalId?.toLowerCase());
+  const reviewing = isActivationReviewOpen && selectedItems.length > 0 && identityVerified && Boolean(currentRoleTab);
+  const reviewBlocked = !identityVerified || selectedItems.length !== selectedIds.size || selectedItems.some(isUnavailable);
+  const loadRoles = () => {
+    if (manualRefreshRunId.current !== undefined) return;
+    if (isPortalInteractionRequired) { void continueMicrosoftSignIn(); return; }
+    if (showInitialAccessState) setTab("all");
+    void refresh({ force: true, showLoading: false, targets: manualRefreshTargets, recoverMissingPortalAccess: true, userInitiated: true });
+  };
   const manualRefreshTargets: AccessSetupTarget[] = enabledRoleFeatures;
   const isPortalInteractionRequired = portalRecoveryStatus.state === "interactionRequired";
   const manualRefreshLabel = isPortalInteractionRequired
@@ -2206,7 +2326,8 @@ function PopupApp() {
             <div className="migration-backup-step">
               <strong>1. Back up your existing data</strong>
               <p>Your settings, aliases, favorites, bundles, justifications, counters, and activity history can be imported into the Edge edition.</p>
-              <button className="btn" onClick={downloadPortableData}>Download settings and history</button>
+              {error && <p role="alert">{error}</p>}
+              <button className="btn" onClick={() => void downloadPortableData().catch(() => setError("Backup failed. Retry before removing this copy."))}>Download settings and history</button>
             </div>
           ) : null}
           <div className="migration-steps">
@@ -2218,7 +2339,7 @@ function PopupApp() {
             {portableDataAvailable ? (
               <div>
                 <strong>3. Restore and verify</strong>
-                <p>In the new extension, open Settings &gt; Backup &amp; Restore, load the JSON file, then save it.</p>
+                <p>In the new extension, open Settings &gt; Data &amp; sync &gt; Backup &amp; Restore. Load the JSON file and review it before restoring.</p>
               </div>
             ) : null}
             <div>
@@ -2232,45 +2353,29 @@ function PopupApp() {
   }
 
   return (
-    <main className={`app-shell ${isActivationReviewOpen && selectedItems.length ? "activation-review-open" : ""}`}>
-      <header className="app-header">
+    <main className={`app-shell workspace ${reviewing ? "activation-review-open" : ""}`}>
+      {!reviewing && <header className="app-header">
         <div className="brand">
           <img src="/img/QuickPim48.png" alt="" />
-          <div>
-            <h1>QuickPIM++</h1>
-            <p>
-              {isLoading ? null : showInitialAccessState ? "Ready to load roles" : `${activatableItemCount} eligible items${isRefreshing ? " so far" : ""}`}
-            </p>
-          </div>
+          <h1>QuickPIM++</h1>
+          {hasActivationDataLoaded && <span className="visually-hidden">{eligibleCount} eligible {eligibleCount === 1 ? "item" : "items"}</span>}
         </div>
         <div className="header-actions" aria-label="Popup actions">
-          <div className="header-account-slot">
-            <AccountMenu identity={identityContext} />
-          </div>
-          <AccessStatusMenu sources={accessSourceStatuses} summary={accessStatusSummary} />
+          <AccountMenu identity={identityContext} sources={accessSourceStatuses} summary={accessStatusSummary}
+            openPortal={openPortalForTarget} onAccess={() => void openSettingsSection("role-access")}
+            onActivity={() => void openSettingsSection("activity")}>
+            {browserSyncStatus?.reminderDue && !showInitialAccessState ? (
+              <BrowserSyncLimitationBanner
+                status={browserSyncStatus}
+                onDetails={() => void openSettingsSection("sync")}
+                onDismiss={(mode) => void dismissSyncReminder(mode)}
+              />
+            ) : null}
+          </AccountMenu>
           <button
             className={`btn icon-btn refresh-button ${isRefreshing || isRequestBusy ? "spinning" : ""} ${needsRefreshAttention && !isRefreshing && !isRequestBusy ? "needs-attention" : ""}`}
             aria-busy={isRefreshing || isRequestBusy}
-            onClick={() => {
-              if (manualRefreshRunId.current !== undefined) {
-                return;
-              }
-              if (isPortalInteractionRequired) {
-                void continueMicrosoftSignIn();
-                return;
-              }
-              if (showInitialAccessState && enabledRoleFeatures.length) {
-                setIsRefreshing(true);
-                setTab(enabledRoleFeatures[0]);
-              }
-              void refresh({
-                force: true,
-                showLoading: false,
-                targets: manualRefreshTargets,
-                recoverMissingPortalAccess: true,
-                userInitiated: true
-              });
-            }}
+            onClick={loadRoles}
             disabled={isManualRefreshing || manualRefreshTargets.length === 0}
             title={isManualRefreshing ? "Refresh in progress" : manualRefreshTargets.length ? manualRefreshLabel : "No enabled role source needs refreshing"}
             aria-label={manualRefreshTargets.length ? manualRefreshLabel : "No enabled role source needs refreshing"}
@@ -2282,17 +2387,12 @@ function PopupApp() {
               </span>
             ) : null}
           </button>
+          <button className="btn icon-btn activation-settings-button" title="Settings" aria-label="Settings"
+            onClick={() => void openSettingsSection("overview")}><Glyph name="settings" /></button>
         </div>
-      </header>
+      </header>}
 
-      {browserSyncStatus?.reminderDue ? (
-        <BrowserSyncLimitationBanner
-          status={browserSyncStatus}
-          onDetails={() => void openSettingsSection("sync")}
-          onDismiss={(mode) => void dismissSyncReminder(mode)}
-        />
-      ) : null}
-
+      <div className="popup-notices">
       {identityContext.mismatch && identityContext.detail !== dismissedIdentityMismatchDetail ? (
         <DismissibleErrorMessage
           className="identity-mismatch"
@@ -2314,54 +2414,17 @@ function PopupApp() {
       ) : null}
 
       <RequestActivity operations={requestActivity.operations} tracked={requestActivity.tracked} error={requestActivity.error} onRetry={requestActivity.retry}
-        getProgress={activityProgress}
+        getProgress={activityProgress} onOpenActivity={() => void openSettingsSection("activity")}
         identity={identityContext} onOpenAccess={() => void openSettingsSection("role-access")} />
 
-      {!showInitialAccessState && visibleTabs.length ? (
-        <nav className="tab-bar" role="tablist" aria-label="Role types">
-          {visibleTabs.map((visibleTab) => {
-            const selected = tab === visibleTab;
-            const selectedPortalUrl = selected ? getPortalUrlForTab(visibleTab) : undefined;
-            return (
-              <div className="tab-slot" role="presentation" key={visibleTab}>
-                <button
-                  id={`popup-tab-${visibleTab}`}
-                  className={`tab-button ${selected ? "active" : ""} ${selectedPortalUrl ? "has-portal-action" : ""}`}
-                  onClick={() => setTab(visibleTab)}
-                  onKeyDown={(event) => {
-                    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.key !== "Home" && event.key !== "End") return;
-                    event.preventDefault();
-                    const currentIndex = visibleTabs.indexOf(visibleTab);
-                    const nextIndex = event.key === "Home"
-                      ? 0
-                      : event.key === "End"
-                        ? visibleTabs.length - 1
-                        : (currentIndex + (event.key === "ArrowRight" ? 1 : -1) + visibleTabs.length) % visibleTabs.length;
-                    const nextTab = visibleTabs[nextIndex];
-                    setTab(nextTab);
-                    window.requestAnimationFrame(() => document.getElementById(`popup-tab-${nextTab}`)?.focus());
-                  }}
-                  role="tab"
-                  aria-selected={selected}
-                  aria-controls="popup-tab-panel"
-                >
-                  {tabLabel(visibleTab)}
-                </button>
-                {selectedPortalUrl ? (
-                  <button
-                    className="tab-portal-button"
-                    onClick={() => void openPortalForTarget(visibleTab)}
-                    title={`Open ${tabLabel(visibleTab)} in Microsoft Entra`}
-                    aria-label={`Open ${tabLabel(visibleTab)} in Microsoft Entra`}
-                  >
-                    <OpenExternalIcon />
-                  </button>
-                ) : null}
-              </div>
-            );
-          })}
-        </nav>
-      ) : null}
+      {unverifiedTargets.map((target) => (
+        <div key={target} className="verification-error" role="status">
+          <span><strong>{tabLabel(target)}</strong> · Status unavailable.
+            {lastVerifiedAt[target] ? ` Last checked ${new Date(lastVerifiedAt[target]!).toLocaleString()}.` : " Check again before requesting access."}</span>
+          <button className="btn" aria-label={`Retry ${tabLabel(target)}`} disabled={isManualRefreshing}
+            onClick={() => void refresh({ force: true, targets: [target], showLoading: false, userInitiated: true })}>Retry</button>
+        </div>
+      ))}
 
       {visibleActivationFailureNotice ? (
         <ActivationFailureBanner
@@ -2426,50 +2489,54 @@ function PopupApp() {
         />
       ) : null}
 
+      </div>
       {showInitialAccessState ? (
-        <InitialAccessState
+        <InitialAccessState onLoad={loadRoles}
           recoveryStatus={portalRecoveryStatus}
           onContinueSignIn={() => void continueMicrosoftSignIn()}
-          onDetails={() => void openSettingsSection("role-access")}
+          onDetails={(section) => void openSettingsSection(section)}
         />
       ) : null}
 
       {!showInitialAccessState && currentRoleTab ? (
         <>
-          <section className="toolbar">
-            <div className="control-with-icon filter-field">
-              <span className="field-icon" aria-hidden="true">
-                <FilterIcon />
-              </span>
-              <input className="input" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search name or scope" aria-label="Filter roles" />
-              {search ? (
-                <button
-                  type="button"
-                  className="field-clear-button"
-                  onClick={() => setSearch("")}
-                  title="Clear search"
-                  aria-label="Clear search"
-                >
-                  <ClearIcon />
-                </button>
-              ) : null}
+          {!reviewing && <>
+          <section className="access-tools" aria-label="Find access">
+            <div className="access-search">
+              <Glyph name="search" />
+              <input ref={searchRef} value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search roles, groups and scopes"
+                aria-label="Filter roles" aria-keyshortcuts="/" maxLength={MAX_SEARCH_LENGTH} onKeyDown={(event) => {
+                  if (event.key === "Escape" && search) { setSearch(""); event.preventDefault(); }
+                }} />
+              {search ? <button className="field-clear-button" onClick={() => { setSearch(""); searchRef.current?.focus(); }}
+                title="Clear search" aria-label="Clear search"><ClearIcon /></button> : <kbd>/</kbd>}
             </div>
-            <SortMenu mode={sortMode} direction={sortDirection} onSelect={selectSortMode} />
-            <button
-              type="button"
-              className={`active-filter-switch ${quickFilters.has("active") ? "active" : ""}`}
-              role="switch"
-              aria-checked={quickFilters.has("active")}
-              aria-label="Show active PIM roles only"
-              onClick={() => toggleQuickFilter("active")}
-              title="Show only currently activated PIM roles"
-            >
-              <span className="switch-track" aria-hidden="true"><span /></span>
-              <span>Active</span>
-            </button>
+            <div className="access-filters">
+              <div className="source-select">
+                <select aria-label="Filter by source" value={currentRoleTab} onChange={(event) => setTab(event.target.value as PopupTab)}>
+                  {visibleTabs.filter((source) => source !== "bundles").map((source) =>
+                    <option key={source} value={source}>{tabLabel(source)}</option>)}
+                </select>
+                <ChevronDownIcon />
+              </div>
+              <label title="Show activated PIM access"><input type="checkbox" checked={quickFilters.has("active")}
+                onChange={() => toggleQuickFilter("active")} />Active</label>
+              <label title="Approvals, scheduled access and requests in progress"><input type="checkbox" checked={quickFilters.has("pending")}
+                onChange={() => toggleQuickFilter("pending")} />Pending{pendingCount > 0 && <span className="pending-count">{pendingCount}</span>}</label>
+              {enabledFeatures.has("bundles") && <button className="open-bundles" onClick={() => {
+                lastSource.current = tab; setTab("bundles"); setReplaceBundleId(undefined);
+              }}><Glyph name="layers" />Bundles</button>}
+            </div>
+            <div className="list-heading">
+              <span>Access</span>
+              <span className="visually-hidden" role="status">{visibleEligibleItems.length} {visibleEligibleItems.length === 1 ? "item" : "items"} shown</span>
+              <SortMenu mode={sortMode} direction={sortDirection} onSelect={selectSortMode} />
+            </div>
           </section>
-          <section className="content" id="popup-tab-panel" role="tabpanel" aria-label={tabLabel(currentRoleTab)}>
+          <section className="content access-list" aria-label={tabLabel(currentRoleTab)} ref={accessListRef}>
             <RoleList
+              unverifiedTargets={unverifiedTargets}
+              readonly={identityContext.mismatch}
               items={visibleEligibleItems}
               getRequestProgress={requestProgressForItem}
               getApprovalRequestId={getApprovalRequestId}
@@ -2485,13 +2552,24 @@ function PopupApp() {
               showLastEnablementDate={settings.preferences.showLastEnablementDate}
               showRemainingActivationTime={quickFilters.has("active") || settings.preferences.showRemainingActivationTime}
               showActiveExpiryDetails={quickFilters.has("active")}
-              emptyText={quickFilters.has("active") ? "No active PIM roles or groups found." : undefined}
+              emptyText={isLoading || isRefreshing ? "Checking access…" : search ? "No access matches your search."
+                : quickFilters.size > 1 ? "No active or pending access." : quickFilters.has("pending") ? "No pending requests."
+                : quickFilters.has("active") ? "No active PIM roles or groups found." : undefined}
               onToggle={toggleSelected}
               onToggleFavorite={(itemId) => void toggleFavorite(itemId)}
               onActivationExpired={queueExpiredActivationRefresh}
             />
+            {!visibleEligibleItems.length && (search || quickFilters.size > 0) ? (
+              <button className="btn clear-filters" onClick={() => { setSearch(""); setQuickFilters(new Set()); searchRef.current?.focus(); }}>Clear filters</button>
+            ) : null}
           </section>
+          </>}
           <ActivationBar
+            items={selectedItems}
+            referenceData={referenceData}
+            identity={identityContext}
+            blocked={reviewBlocked}
+            onRemove={toggleSelected}
             durationHours={durationHours}
             setDurationHours={setDurationHours}
             justification={justification}
@@ -2515,7 +2593,7 @@ function PopupApp() {
             selectedCount={selectedItems.length}
             selectedDirectoryRoleCount={selectedDirectoryRoleCount}
             requestMode={requestMode}
-            isReviewOpen={isActivationReviewOpen}
+            isReviewOpen={reviewing}
             isActivating={isActivating}
             onContinue={() => setIsActivationReviewOpen(true)}
             onBack={() => {
@@ -2526,70 +2604,62 @@ function PopupApp() {
             onDeactivate={() => void deactivate(selectedItems)}
             onSaveJustification={() => void saveCurrentJustification()}
             onClearSelection={() => void clearSelectionAndDraft()}
-            onOpenSettings={() => void openSettingsSection("activation")}
           />
         </>
       ) : null}
 
       {!showInitialAccessState && activeTabIsVisible && tab === "bundles" ? (
-        <section className="content bundle-tab" id="popup-tab-panel" role="tabpanel" aria-label="Bundles">
+        <section className="content bundle-tab" aria-label="Bundles">
+          <div className="bundles-heading">
+            {enabledRoleFeatures.length > 0 && <button className="btn icon-btn" aria-label="Back to access" onClick={() => {
+              setReplaceBundleId(undefined); setTab(lastSource.current);
+            }}><ArrowLeftIcon /></button>}
+            <h2>Bundles</h2>
+            <button className="btn bundle-settings-button" onClick={() => void openSettingsSection("bundles")}>Manage bundles</button>
+          </div>
           <div className="bundle-list">
             {settings.bundles.length ? (
               settings.bundles.map((bundle) => {
-                const expansion = expandBundle(bundle, displayItems);
-                const preflight = getBundlePreflight(bundle, displayItems, "");
-                const configuredItems = bundle.itemIds.map((itemId) => getItemByPersistedId(itemsById, itemId));
-                const itemSummary = configuredItems.map((item, index) => item
-                  ? getDisplayName(item, settings, referenceData)
-                  : settings.aliasesByItemId[bundle.itemIds[index]] || "Unavailable item"
-                ).join(", ") || "No items configured";
+                const preflight = getBundlePreflight(bundle, displayItems, "", itemsById, isUnavailable);
+                const partial = preflight.readyCount !== bundle.itemIds.length;
+                const confirmingReplace = replaceBundleId === bundle.id && selectedIds.size > 0;
+                const immediate = !partial && !preflight.isBlocked && Boolean(bundle.defaultDurationHours)
+                  && preflight.readyItems.every((item) => item.activationPolicyState !== "pending")
+                  && !(preflight.needsJustification && getGenericJustificationWarning(bundle.defaultJustification || ""));
                 return (
                   <article className="bundle-card" key={bundle.id}>
                     <div className="bundle-card-heading">
                       <h3>{bundle.name}</h3>
-                      <span>{bundle.itemIds.length} item{bundle.itemIds.length === 1 ? "" : "s"}</span>
+                      <span>{preflight.readyCount} of {bundle.itemIds.length} ready</span>
                     </div>
-                    <div className="bundle-configuration">
-                      <p>
-                        <span className="bundle-config-label">Roles/groups</span>
-                        <span className="bundle-config-value bundle-item-summary" title={itemSummary}>{itemSummary}</span>
-                      </p>
-                      <div className="bundle-default-grid">
-                        <p>
-                          <span className="bundle-config-label">Default time</span>
-                          <span className="bundle-config-value">{formatBundleDuration(bundle.defaultDurationHours)}</span>
-                        </p>
-                        <p>
-                          <span className="bundle-config-label">Justification</span>
-                          <span className="bundle-config-value bundle-justification" title={bundle.defaultJustification || "Not set"}>
-                            {bundle.defaultJustification || "Not set"}
-                          </span>
-                        </p>
-                      </div>
+                    {bundle.itemIds.map((id) => {
+                      const item = getItemByPersistedId(itemsById, id);
+                      const skip = !item ? "Unavailable" : item.status === "active" ? "Already active" :
+                        item.status === "scheduled" ? "Scheduled" : item.status === "pendingApproval" ? "Awaiting approval" :
+                        requestProgressForItem(item)?.label || (isUnavailable(item) ? "Check status" : "");
+                      return <div key={id} className="bundle-target">
+                        <span>{item ? getDisplayName(item, settings, referenceData) : settings.aliasesByItemId[id] || id}
+                          {item && <small><AccessIcon type={item.type} />{sourceLabel(item)} · {getScopeLabel(item, referenceData)}</small>}</span>
+                        <strong>{skip ? `Skip · ${skip}` : "Ready"}</strong>
+                      </div>;
+                    })}
+                    <div className="bundle-parameters">
+                      <strong>{formatBundleDuration(preflight.durationHours)}{preflight.needsApproval && " · Approval required"}</strong>
+                      <span>{preflight.needsJustification ? bundle.defaultJustification || "Reason required" : "No justification required"}</span>
                     </div>
-                    <p className="bundle-preflight">
-                      {preflight.readyCount} ready / {preflight.alreadyActiveCount} already active / {preflight.pendingApprovalCount} pending
-                      {preflight.missingCount ? ` / ${preflight.missingCount} missing` : ""}
-                      {preflight.strictestMaxDurationHours ? ` / max ${preflight.strictestMaxDurationHours}h` : ""}
-                    </p>
-                    {preflight.blockedReason ? <p className="bundle-blocked-reason">{preflight.blockedReason}</p> : null}
+                    {preflight.blockedReason && <p className="bundle-blocked-reason">{preflight.blockedReason}</p>}
+                    {confirmingReplace && <p role="alert">Replace your selection and its request details with this bundle?</p>}
                     <div className="button-row bundle-actions">
-                      <button
-                        className="btn secondary"
-                        onClick={() => useBundleDefaults(bundle)}
-                        disabled={!expansion.items.length || isActivating}
-                        title="Load the available bundle items so you can review or change the activation settings"
-                      >
-                        Load selection
+                      {confirmingReplace && <button className="btn" onClick={() => setReplaceBundleId(undefined)}>Keep draft</button>}
+                      <button className={`btn ${immediate && !confirmingReplace ? "secondary" : "primary"}`}
+                        onClick={() => useBundleDefaults(bundle, preflight.readyItems, preflight.durationHours)}
+                        disabled={!preflight.readyCount || isActivating}>
+                        {confirmingReplace ? "Replace draft and review" : partial ? `Review ${preflight.readyCount} ready` : "Review bundle"}
                       </button>
-                      <button
-                        className="btn primary"
-                        onClick={() => void activate(preflight.readyItems, bundle)}
-                        disabled={preflight.isBlocked || isActivating}
-                        title="Activate the ready bundle items immediately with the saved duration and justification"
-                      >
-                        {isActivating ? "Activating..." : "Activate now as-is"}
-                      </button>
+                      {immediate && !confirmingReplace && <button className="btn primary" disabled={isActivating}
+                        onClick={() => void activate(preflight.readyItems, bundle)}>
+                        {isActivating ? "Starting…" : "Activate now"}
+                      </button>}
                     </div>
                   </article>
                 );
@@ -2598,19 +2668,14 @@ function PopupApp() {
               <EmptyState text="Create role bundles from Settings." />
             )}
           </div>
-          <div className="bundle-tab-footer">
-            <button className="btn bundle-settings-button" onClick={() => void openSettingsSection("bundles")}>
-              Open settings
-            </button>
-          </div>
         </section>
       ) : null}
 
       {!isLoading && !showInitialAccessState && !visibleTabs.length ? (
         <section className="content item-list empty-state">
-          <p>No enabled features have data yet. Enable features in Settings or refresh data.</p>
-          <button className="btn" onClick={() => void openSettingsSection("role-access")}>
-            Settings
+          <p>Enable a role source or bundles to get started.</p>
+          <button className="btn" onClick={() => void openSettingsSection("appearance")}>
+            Choose sources
           </button>
         </section>
       ) : null}
@@ -2670,7 +2735,7 @@ function PermissionWarningBanner({
         </strong>
         <p>
           {signInRequired
-            ? "Continue the account prompt; available roles remain usable."
+            ? "Finish signing in. Available roles remain usable."
             : recoveryInProgress
               ? "QuickPIM++ will update the affected source when Microsoft access is ready. Available roles remain usable."
               : "Use Refresh in the top-right. Available roles remain usable."}
@@ -2694,13 +2759,15 @@ function PermissionWarningBanner({
 }
 
 function InitialAccessState({
+  onLoad,
   recoveryStatus,
   onContinueSignIn,
   onDetails
 }: {
   recoveryStatus: PortalRecoveryStatus;
+  onLoad: () => void;
   onContinueSignIn: () => void;
-  onDetails: () => void;
+  onDetails: (section: "role-access" | "appearance") => void;
 }) {
   const needsInteraction = recoveryStatus.state === "interactionRequired";
   const isWaiting = recoveryStatus.state === "waiting";
@@ -2708,7 +2775,7 @@ function InitialAccessState({
   return (
     <section className="initial-access-state" role="status" aria-labelledby="initial-access-title">
       <div className={`initial-access-arrow ${needsInteraction ? "sign-in" : ""}`} aria-hidden="true">
-        {needsInteraction ? <SignInIcon /> : isWaiting ? <span className="spinner large" /> : <ArrowUpRightIcon />}
+        {needsInteraction ? <SignInIcon /> : isWaiting ? <span className="spinner large" /> : <Glyph name="shield-check" />}
       </div>
       <div className="initial-access-copy">
         <h2 id="initial-access-title">
@@ -2721,7 +2788,7 @@ function InitialAccessState({
             ? needsSignIn
               ? "Choose an account or finish signing in from the QuickPIM++ access refresh tab."
               : "Complete the Microsoft prompt in the QuickPIM++ access refresh tab."
-            : isWaiting ? "The temporary Microsoft pages are still loading in the background." : "Use the highlighted Refresh button above."}
+            : isWaiting ? "The temporary Microsoft pages are still loading in the background." : "Find your eligible roles and groups using your Microsoft account."}
         </p>
         <p className="muted">
           {needsInteraction
@@ -2731,22 +2798,48 @@ function InitialAccessState({
       </div>
       <div className="button-row initial-access-actions">
         {needsInteraction ? <button className="btn primary" onClick={onContinueSignIn}>Continue sign-in</button> : null}
-        <button className="btn subtle" onClick={onDetails}>Access details</button>
+        {!needsInteraction && !isWaiting && <button className="btn primary" onClick={onLoad}>Load roles</button>}
+        <button className="btn subtle" onClick={() => onDetails(needsInteraction || isWaiting ? "role-access" : "appearance")}>{needsInteraction || isWaiting ? "Access details" : "Choose sources"}</button>
       </div>
     </section>
   );
 }
 
-type AccountCopyField = "account" | "tenant";
+function sourceLabel(item: ActivationItem) {
+  return item.type === "directoryRole" ? "Entra" : item.type === "azureRole" ? "Azure" : "PIM group";
+}
 
-function AccountMenu({ identity }: { identity: IdentityContext }) {
+function Glyph({ name }: { name: "settings" | "search" | "layers" | "arrow-right" | "shield-check" }) {
+  return <span aria-hidden="true" className={`glyph glyph-${name}`} />;
+}
+
+function compactAccount(identity: IdentityContext) {
+  if (identity.mismatch) return "Check account";
+  const [user, domain] = identity.principalName?.split("@") || [];
+  if (!user || !domain) return identity.principalName || (identity.principalId ? `Account …${identity.principalId.slice(-6)}` : "Account");
+  const [first, last] = user.split(".");
+  const title = (value: string) => value.charAt(0).toUpperCase() + value.slice(1);
+  return `${title(first)}${last ? " " + title(last[0]) + "." : ""} · ${title(domain.split(".")[0])}`;
+}
+
+type AccountCopyField = "account" | "tenant" | "principal";
+
+function AccountMenu({ identity, sources, summary, openPortal, onAccess, onActivity, children }: {
+  children?: React.ReactNode;
+  identity: IdentityContext;
+  sources: PopupAccessSourceStatus[];
+  summary: PopupAccessStatusSummary;
+  openPortal: (source: RoleTab) => void;
+  onAccess: () => void;
+  onActivity: () => void;
+}) {
   const account = identity.principalName || identity.principalId || "No account captured";
   const tenant = identity.tenantId || "Not available";
   const [copyState, setCopyState] = useState<{ field: AccountCopyField; success: boolean } | null>(null);
   const menuRef = useRef<HTMLDetailsElement>(null);
   const copyStateTimer = useRef<number | undefined>(undefined);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     function closeWhenClickingOutside(event: PointerEvent) {
       const menu = menuRef.current;
       if (menu?.open && event.target instanceof Node && !menu.contains(event.target)) {
@@ -2791,11 +2884,13 @@ function AccountMenu({ identity }: { identity: IdentityContext }) {
   return (
     <details ref={menuRef} className="header-popover account-popover" name="quickpim-header-popover">
       <summary
-        className={`header-account-button ${identity.identityCount ? "available" : "unavailable"}`}
-        title="Show Microsoft account details"
-        aria-label="Show Microsoft account details"
+        className={`header-account-button token-status-summary ${identity.mismatch ? "warn" : summary.tone}`}
+        title={`${identity.label || "Microsoft account"} · ${summary.label}`}
+        aria-label={`Microsoft account and access. ${identity.label || "No account"}. ${summary.label}`}
       >
-        <AccountIcon />
+        <span className="account-dot" />
+        <span className="account-short">{identity.identityCount ? compactAccount(identity) : summary.label}</span>
+        <ChevronDownIcon />
       </summary>
       <div className="header-popover-panel account-popover-panel">
         <AccountDetailRow
@@ -2812,9 +2907,26 @@ function AccountMenu({ identity }: { identity: IdentityContext }) {
           copyState={copyState}
           onCopy={copyAccountValue}
         />
+        {identity.principalId && <AccountDetailRow field="principal" label="Object ID" value={identity.principalId}
+          copyState={copyState} onCopy={copyAccountValue} />}
+        <div className="token-status-panel">
+          <strong>{summary.label}</strong>
+          {sources.map((source) => (
+            <div className={`token-source-row ${source.needed ? source.tone : "not-needed"}`} key={source.id} title={source.detail}>
+              <span className="token-source-label"><AccessIcon type={source.id} />{source.label}</span>
+              <span className="token-source-value">{source.value}</span>
+              {source.needed && <button className="btn icon-btn" onClick={() => openPortal(source.id)}
+                title={`Open ${source.label} in Microsoft Entra`} aria-label={`Open ${source.label} in Microsoft Entra`}>
+                <OpenExternalIcon /></button>}
+            </div>
+          ))}
+        </div>
+        <div className="button-row"><button className="btn" onClick={onAccess}>Manage access</button>
+          <button className="btn" onClick={onActivity}>Activity</button></div>
         <span className="visually-hidden" role="status" aria-live="polite">
           {copyState ? `${copyState.success ? "Copied" : "Could not copy"} ${copyFieldLabel(copyState.field)}.` : ""}
         </span>
+        {children}
         {identity.mismatch ? <span className="popover-warning">Multiple Microsoft identities detected.</span> : null}
       </div>
     </details>
@@ -2855,40 +2967,7 @@ function AccountDetailRow({
 }
 
 function copyFieldLabel(field: AccountCopyField): string {
-  return field === "account" ? "account" : "tenant ID";
-}
-
-function AccessStatusMenu({
-  sources,
-  summary
-}: {
-  sources: PopupAccessSourceStatus[];
-  summary: PopupAccessStatusSummary;
-}) {
-  return (
-    <details className="header-popover token-status-popover" name="quickpim-header-popover">
-      <summary
-        className={`token-status-summary ${summary.tone}`}
-        title="Show role access status"
-        aria-label={`Role access status: ${summary.label}. Show details`}
-      >
-        <span>{summary.label}</span>
-        <ChevronDownIcon />
-      </summary>
-      <div className="header-popover-panel token-status-panel">
-        {sources.map((source) => (
-          <div
-            className={`token-source-row ${source.needed ? source.tone : "not-needed"}`}
-            key={source.id}
-            title={source.detail}
-          >
-            <span className="token-source-label">{source.label}</span>
-            <span className="token-source-value">{source.value}</span>
-          </div>
-        ))}
-      </div>
-    </details>
-  );
+  return field === "account" ? "account" : field === "principal" ? "object ID" : "tenant ID";
 }
 
 function LoadingState() {
@@ -2912,13 +2991,13 @@ function SortMenu({
   const detailsRef = useRef<HTMLDetailsElement>(null);
   const options: Array<{ id: SortMode; label: string }> = [
     { id: "name", label: "Name" },
-    { id: "lastUsed", label: "Last use" },
+    { id: "lastUsed", label: "Last used" },
     { id: "activationCount", label: "Activation count" },
     { id: "scope", label: "Scope" }
   ];
   const selectedLabel = options.find((option) => option.id === mode)?.label || "Name";
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const closeOnOutsidePointer = (event: PointerEvent) => {
       if (detailsRef.current?.open && !detailsRef.current.contains(event.target as Node)) {
         detailsRef.current.removeAttribute("open");
@@ -2944,11 +3023,17 @@ function SortMenu({
         aria-label={`Sort roles by ${selectedLabel}, ${direction}`}
         title={`Sort by ${selectedLabel}. Select ${selectedLabel} again to reverse the order.`}
       >
-        <SortIcon />
         <span className="sort-menu-label">{selectedLabel}</span>
         <span className="sort-direction" aria-hidden="true">{direction === "ascending" ? "↑" : "↓"}</span>
       </summary>
-      <div className="sort-menu-options" role="menu" aria-label="Sort roles">
+      <div className="sort-menu-options" role="menu" aria-label="Sort roles" onKeyDown={(event) => {
+        if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+        event.preventDefault();
+        const choices = [...event.currentTarget.querySelectorAll("button")];
+        const i = choices.indexOf(event.target as HTMLButtonElement);
+        choices[event.key === "Home" ? 0 : event.key === "End" ? choices.length - 1 :
+          (i + (event.key === "ArrowUp" ? -1 : 1) + choices.length) % choices.length]?.focus();
+      }}>
         {options.map((option) => (
           <button
             type="button"
@@ -2958,6 +3043,7 @@ function SortMenu({
             onClick={() => {
               onSelect(option.id);
               detailsRef.current?.removeAttribute("open");
+              detailsRef.current?.querySelector("summary")?.focus();
             }}
             key={option.id}
             title={option.id === mode ? `Reverse ${option.label} order` : `Sort by ${option.label}`}
@@ -3058,7 +3144,11 @@ function ActivationBar(props: {
   onDeactivate: () => void;
   onSaveJustification: () => void;
   onClearSelection: () => void;
-  onOpenSettings: () => void;
+  items: ActivationItem[];
+  referenceData?: ReferenceDataCache;
+  identity: IdentityContext;
+  blocked: boolean;
+  onRemove: (id: string) => void;
 }) {
   const hasSelection = props.selectedCount > 0;
   const isDeactivateMode = props.requestMode === "deactivate";
@@ -3079,28 +3169,62 @@ function ActivationBar(props: {
     ? props.durationHours
     : props.durationOptions[0]?.value;
 
+  const picker = useRef<HTMLDetailsElement>(null);
+  const reviewTitle = useRef<HTMLHeadingElement>(null);
+  const continueButton = useRef<HTMLButtonElement>(null);
+  const wasOpen = useRef(false);
+  useEffect(() => {
+    if (props.isReviewOpen) reviewTitle.current?.focus();
+    else if (wasOpen.current) (continueButton.current || document.querySelector<HTMLElement>('[aria-label="Filter roles"]'))?.focus();
+    wasOpen.current = props.isReviewOpen;
+  }, [props.isReviewOpen]);
+  if (!hasSelection) return null;
+  const durationLabel = props.durationOptions.find((option) => option.value === selectedDuration)?.label;
+  const account = props.identity.principalName || props.identity.label || "Microsoft account";
+  const verb = isDeactivateMode ? "Disable" : "Activate";
+  const count = `${props.selectedCount} item${props.selectedCount === 1 ? "" : "s"}`;
+  if (!props.isReviewOpen) return (
+    <footer className="selection-footer">
+      <div className="selection-info" role="status">
+        <strong>{props.selectedCount} selected</strong>
+        <small>{props.blocked ? "Refresh to verify access" : [...new Set(props.items.map(sourceLabel))].join(" + ")}</small>
+      </div>
+      <button className="btn icon-btn clear-selection" title="Unselect all" aria-label="Unselect all"
+        onClick={props.onClearSelection} disabled={props.isActivating}><span className="visually-hidden">Unselect all</span><ClearIcon /></button>
+      <button className="btn primary" ref={continueButton} onClick={props.onContinue} disabled={props.isActivating || props.blocked}>
+        Review {isDeactivateMode ? "deactivation" : "activation"} <Glyph name="arrow-right" />
+      </button>
+    </footer>
+  );
+
   return (
     <section className="activation-bar">
-      {hasSelection && !props.isReviewOpen ? (
-        <div className="button-row activation-footer-actions">
-          <button
-            className="btn primary"
-            onClick={props.onContinue}
-            disabled={props.isActivating}
-            aria-label={`Continue with ${props.selectedCount} selected`}
-          >
-            Continue
-          </button>
-          <button className="btn subtle" onClick={props.onClearSelection} disabled={props.isActivating}>
-            Unselect all
-          </button>
-          <button className="btn activation-settings-button" onClick={props.onOpenSettings}>
-            Settings
-          </button>
+      <header className="review-heading">
+        <button className="btn icon-btn activation-review-back-button" onClick={props.onBack} disabled={props.isActivating}
+          title="Back to role selection" aria-label="Back to role selection"><ArrowLeftIcon /></button>
+        <div>
+          <h1 tabIndex={-1} ref={reviewTitle}>Review {isDeactivateMode ? "deactivation" : "activation"}</h1>
+          <span title={props.identity.detail}>{account}{props.identity.tenantId && ` · Tenant …${props.identity.tenantId.slice(-6)}`}</span>
         </div>
-      ) : null}
-      {hasSelection && props.isReviewOpen ? (
-        <div className="activation-review-scroll">
+        <span className="review-avatar" aria-hidden="true">{account.split("@")[0].split(/[. _-]/).slice(0, 2).map((part) => part[0]).join("").toUpperCase()}</span>
+      </header>
+      <div className="activation-review-scroll">
+          <section aria-label="Selected access">
+            <h2>Selected access</h2>
+            {props.items.map((item) => {
+              const name = getDisplayName(item, props.settings, props.referenceData);
+              const scope = getScopeLabel(item, props.referenceData);
+              return <div key={item.id} className="review-target">
+                <AccessIcon type={item.type} tile />
+                <div><strong>{name}</strong>
+                  {item.sourceName && name !== item.sourceName && <small>{item.sourceName}</small>}
+                  <small>{sourceLabel(item)} · {scope}{isActivateMode && item.activationRequirements?.approval && " · Approval required"}</small>
+                </div>
+                <button className="btn icon-btn" aria-label={`Remove ${name}, ${scope}`} title="Remove from selection"
+                  disabled={props.isActivating} onClick={() => props.onRemove(item.id)}><ClearIcon /></button>
+              </div>;
+            })}
+          </section>
           {isActivateMode && props.selectedDirectoryRoleCount > 4 ? (
             <div className="practice-warning" role="status">
               <strong>Select only what you need.</strong>
@@ -3111,21 +3235,23 @@ function ActivationBar(props: {
           ) : null}
           {isActivateMode && props.durationOptions.length ? (
             <div className="field">
-              <label htmlFor="activation-duration">Activation time</label>
-              <select
-                id="activation-duration"
-                disabled={props.isActivating}
-                className="select"
-                value={String(selectedDuration)}
-                onChange={(event) => props.setDurationHours(Number(event.target.value))}
-                title="Activation duration"
-              >
-                {props.durationOptions.map((option) => (
-                  <option key={option.value} value={option.value}>
-                    {option.label}
-                  </option>
-                ))}
-              </select>
+              <div className="duration-heading">
+                <label htmlFor="activation-duration">Duration</label>
+                {props.items.some((item) => item.activationRequirements?.maxDurationHours) &&
+                  <span>Maximum {props.durationOptions.at(-1)?.label}</span>}
+              </div>
+              <div className="duration-choices" role="group" aria-label="Activation duration">
+                {props.durationOptions.filter((option) => [0.5, 1, 2].includes(option.value)).map((option) =>
+                  <button type="button" key={option.value} disabled={props.isActivating} aria-pressed={option.value === selectedDuration}
+                    onClick={() => props.setDurationHours(option.value)}>{option.value === 0.5 ? "30 min" : option.label}</button>)}
+                <select id="activation-duration" disabled={props.isActivating} aria-label="All durations"
+                  className={![0.5, 1, 2].includes(selectedDuration) ? "chosen" : ""}
+                  value={[0.5, 1, 2].includes(selectedDuration) ? "" : String(selectedDuration)}
+                  onChange={(event) => props.setDurationHours(Number(event.target.value))}>
+                  <option value="" disabled>Other</option>
+                  {props.durationOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                </select>
+              </div>
             </div>
           ) : null}
           {showJustificationField ? (
@@ -3155,10 +3281,11 @@ function ActivationBar(props: {
                   <SaveIcon />
                 </button>
               </div>
-            </div>
-          ) : null}
-          {showJustificationShortcuts ? (
-            <div className="justification-shortcuts">
+              {showJustificationShortcuts ? (
+            <details className="justification-shortcuts" ref={picker} onToggle={(event) => {
+                if (event.currentTarget.open) picker.current?.querySelector(".justification-picker-list")?.scrollIntoView?.({ block: "nearest" });
+              }}>
+              <summary>{savedJustifications.length ? "Saved reasons" : "Recent reasons"} <ChevronDownIcon /></summary>
               <div className="justification-view-switch" role="tablist" aria-label="Justification source">
                 <button
                   className={justificationView === "history" ? "active" : ""}
@@ -3195,12 +3322,18 @@ function ActivationBar(props: {
                     disabled={props.isActivating}
                     type="button"
                     key={`${justificationView}:${item}`}
-                    onClick={() => props.setJustification(item)}
+                    onClick={() => {
+                      props.setJustification(item);
+                      if (picker.current) picker.current.open = false;
+                      document.getElementById("activation-justification")?.focus();
+                    }}
                   >
                     {item}
                   </button>
                 ))}
               </div>
+            </details>
+              ) : null}
             </div>
           ) : null}
           {isActivateMode && props.requirements.needsTicket ? (
@@ -3209,39 +3342,23 @@ function ActivationBar(props: {
               <input className="input" disabled={props.isActivating} maxLength={128} aria-label="Ticket number" value={props.ticketNumber} onChange={(event) => props.setTicketNumber(event.target.value)} placeholder="Ticket number" />
             </div>
           ) : null}
+          {props.blocked && <div className="verification-error" role="alert">Check the selected access before continuing. Some items are unavailable.</div>}
+          {props.selectedCount > 1 && <div className="shared-note">
+            {isDeactivateMode ? "The same note applies to all selected items." :
+              "The same duration applies to all items. Required fields follow each item’s policy."}
+          </div>}
+      </div>
+      <footer className="selection-footer activation-review-actions">
+        <div className="selection-info">
+          <strong>{isDeactivateMode ? count : durationLabel}</strong>
+          <small>{isDeactivateMode ? "End access early" : "From activation"}</small>
         </div>
-      ) : null}
-      {props.isReviewOpen || !hasSelection ? (
-        <div className={`button-row activation-footer-actions ${hasSelection && props.isReviewOpen ? "activation-review-actions" : "activation-idle-actions"}`}>
-          {hasSelection && props.isReviewOpen ? (
-            <>
-              <button
-                className="btn icon-btn activation-review-back-button"
-                type="button"
-                onClick={props.onBack}
-                disabled={props.isActivating}
-                title="Back to role selection"
-                aria-label="Back to role selection"
-              >
-                <ArrowLeftIcon />
-              </button>
-              <button className="btn primary" onClick={isDeactivateMode ? props.onDeactivate : props.onActivate} disabled={props.isActivating}>
-                {props.isActivating
-                  ? "Starting request…"
-                  : isDeactivateMode ? `Disable ${props.selectedCount} selected` : `Activate ${props.selectedCount} selected`}
-              </button>
-            </>
-          ) : null}
-          {hasSelection ? (
-            <button className="btn subtle" onClick={props.onClearSelection} disabled={props.isActivating}>
-              Unselect all
-            </button>
-          ) : null}
-          <button className="btn activation-settings-button" onClick={props.onOpenSettings}>
-            Settings
-          </button>
-        </div>
-      ) : null}
+        <button className="btn subtle" onClick={props.onClearSelection} disabled={props.isActivating}>Unselect all</button>
+        <button className="btn primary" onClick={isDeactivateMode ? props.onDeactivate : props.onActivate}
+          disabled={props.isActivating || props.blocked}>
+          {props.isActivating ? "Starting request…" : `${verb} ${count}`}
+        </button>
+      </footer>
     </section>
   );
 }
@@ -3255,30 +3372,12 @@ function ArrowLeftIcon() {
   );
 }
 
-function ArrowUpRightIcon() {
-  return (
-    <svg viewBox="0 0 24 24" aria-hidden="true" className="initial-access-arrow-icon">
-      <path d="M5 19 19 5" />
-      <path d="M9 5h10v10" />
-    </svg>
-  );
-}
-
 function SignInIcon() {
   return (
     <svg viewBox="0 0 24 24" aria-hidden="true" className="initial-access-arrow-icon">
       <path d="M14 8l4 4-4 4" />
       <path d="M18 12H8" />
       <path d="M11 5H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h5" />
-    </svg>
-  );
-}
-
-function AccountIcon() {
-  return (
-    <svg viewBox="0 0 24 24" aria-hidden="true" className="button-icon">
-      <circle cx="12" cy="8" r="3" />
-      <path d="M5 20a7 7 0 0 1 14 0" />
     </svg>
   );
 }
@@ -3331,27 +3430,6 @@ function SaveIcon() {
       <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z" />
       <path d="M17 21v-8H7v8" />
       <path d="M7 3v5h8" />
-    </svg>
-  );
-}
-
-function FilterIcon() {
-  return (
-    <svg viewBox="0 0 24 24" aria-hidden="true" className="field-icon-svg">
-      <path d="M4 5h16" />
-      <path d="M7 12h10" />
-      <path d="M10 19h4" />
-    </svg>
-  );
-}
-
-function SortIcon() {
-  return (
-    <svg viewBox="0 0 24 24" aria-hidden="true" className="field-icon-svg">
-      <path d="M7 4v16" />
-      <path d="M4 7l3-3 3 3" />
-      <path d="M17 20V4" />
-      <path d="M14 17l3 3 3-3" />
     </svg>
   );
 }
@@ -3458,7 +3536,8 @@ function getActivationCacheView(
     compatibleCacheKey: (target, cacheKey) => isTargetCacheKeyForCurrentIdentity(cacheKey, tokenStatus, target),
     legacyCacheKey,
     now,
-    freshTtlMs: DEFAULT_ACTIVE_CACHE_TTL_MS
+    freshTtlMs: DEFAULT_ACTIVE_CACHE_TTL_MS,
+    usableTtlMs: STALE_ELIGIBLE_CACHE_TTL_MS
   });
   return {
     eligibleCache,
@@ -3473,13 +3552,14 @@ function getRequestModeForItem(item: ActivationItem | undefined): PopupRequestMo
   return actionState.selectable ? actionState.mode : undefined;
 }
 
-async function fetchActivationSnapshot(targets: AccessSetupTarget[]): Promise<ActivationSnapshot> {
+async function fetchActivationSnapshot(targets: AccessSetupTarget[], refresh: "all" | "stale" | "status"): Promise<ActivationSnapshot> {
   try {
     const snapshot = await sendMessage<ActivationSnapshot>(
       {
         action: "getActivationSnapshot",
         targets,
-        detail: "core"
+        detail: "core",
+        refresh
       },
       { timeoutMs: ACTIVATION_SNAPSHOT_TIMEOUT_MS, timeoutMessage: `${targets.map(tabLabel).join(", ")} refresh timed out. Cached data remains available.` }
     );
@@ -3487,7 +3567,7 @@ async function fetchActivationSnapshot(targets: AccessSetupTarget[]): Promise<Ac
       return snapshot;
     }
   } catch (error) {
-    if (isOperationTimeoutError(error)) {
+    if (isOperationTimeoutError(error) || !/unsupported|unknown (?:action|message)/i.test(String(error))) {
       throw error;
     }
     // Fall through to the legacy paired calls for compatibility with older/background test runtimes.
@@ -3511,11 +3591,16 @@ async function fetchActivationSnapshot(targets: AccessSetupTarget[]): Promise<Ac
   };
 }
 
-async function enrichActivationPolicies(items: ActivationItem[]): Promise<ActivationItem[]> {
-  return sendMessage<ActivationItem[]>(
-    { action: "enrichActivationPolicies", items },
-    { timeoutMs: ACTIVATION_SNAPSHOT_TIMEOUT_MS, timeoutMessage: "Activation policy verification timed out. Retry the request." }
-  );
+async function enrichActivationPolicies(items: ActivationItem[], refreshStartedAt?: number): Promise<ActivationItem[]> {
+  const enriched: ActivationItem[] = [];
+  for (let offset = 0; offset < items.length; offset += 100) {
+    const batch = await sendMessage<ActivationItem[]>(
+      { action: "enrichActivationPolicies", items: items.slice(offset, offset + 100), ...(refreshStartedAt ? { refreshStartedAt } : {}) },
+      { timeoutMs: ACTIVATION_SNAPSHOT_TIMEOUT_MS, timeoutMessage: "Activation policy verification timed out. Retry the request." }
+    );
+    enriched.push(...batch);
+  }
+  return enriched;
 }
 
 function getUniquePolicyCandidates(items: ActivationItem[]): ActivationItem[] {

@@ -1,6 +1,12 @@
 # QuickPIM++ Security Review
 
-Reviewed for v2.19.0.
+Reviewed for v2.20.0.
+
+## v2.20.0 Access and request isolation
+
+The popup restores sensitive draft fields only for a matching tenant and account. Activity hides details when it cannot verify ownership. A failed status check keeps the last verified state and prevents conflicting submissions. Scheduled access requires a matching active assignment before deactivation is available.
+
+The background worker separates status and eligibility refreshes, rejects stale responses after a credential change and rechecks policy before resuming unsent work. Automatic read retries are bounded. Requests with unknown write outcomes are never automatically resubmitted. Source icons ship with the extension. These changes add no browser permissions or remote code.
 
 ## v2.19.0 Per-request Approval Refresh
 

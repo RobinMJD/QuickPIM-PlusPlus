@@ -1,5 +1,10 @@
 import type { TokenKind, TokenStatus, TokenStatusEntry } from "./types";
 
+export function isTokenStatus(value: TokenStatus | null | undefined): value is TokenStatus {
+  return typeof value?.graph?.hasToken === "boolean" && typeof value?.azureManagement?.hasToken === "boolean"
+    && (!value.graphTargets || Object.values(value.graphTargets).every((entry) => typeof entry?.hasToken === "boolean"));
+}
+
 export function makeTokenStatus(
   token?: string,
   timestamp?: number,

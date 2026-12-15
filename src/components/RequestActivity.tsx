@@ -1,85 +1,100 @@
+import { AccessIcon } from "./AccessIcon";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { sanitizeErrorMessage } from "../lib/security";
 import { formatLoadMessages } from "../lib/popupModel";
-import { loadRequestOperations, markRequestOperationResultsSeen, requestOperationMatchesIdentity, REQUEST_OPERATIONS_LOCAL_KEY } from "../lib/requestOperations";
-import { loadTrackedRequests, REQUEST_TRACKING_KEY } from "../lib/requestTracking";
-import { getRequestActivitySummary, getRequestResultVisibleUntil, getRequestItemProgress, isRequestOperationFinished, shouldShowPopupRequest } from "../lib/requestActivity";
+import { markRequestOperationResultsSeen, requestOperationMatchesIdentity, sanitizeRequestOperations, REQUEST_OPERATIONS_LOCAL_KEY } from "../lib/requestOperations";
+import { loadTrackedRequests, REQUEST_TRACKING_KEY, sanitizeTrackedRequestStore } from "../lib/requestTracking";
+import {
+  getRequestActivitySummary, getRequestResultVisibleUntil, getRequestItemProgress, isMovingRequest,
+  isRequestOperationFinished, nextRequestDisplayChange, shouldShowPopupRequest
+} from "../lib/requestActivity";
 import { formatExtensionDuration } from "../lib/requestExtension";
+import { formatLocalDateTime } from "../lib/dateFormat";
 import type { RequestProgressResolver } from "../lib/requestActivity";
 import { sendRuntimeMessage } from "../lib/runtimeMessaging";
 import type { RequestOperationRecord, TrackedPimRequest } from "../lib/types";
+import "./RequestActivity.css";
 
 export function useRequestActivity() {
   const [operations, setOperations] = useState<RequestOperationRecord[]>([]);
   const [tracked, setTracked] = useState<TrackedPimRequest[]>([]);
   const [error, setError] = useState("");
   const [clock, setClock] = useState(Date.now);
-  const reloadRef = useRef<() => Promise<void>>(async () => undefined);
-  const retryRef = useRef<() => Promise<void>>(async () => undefined);
-  const reload = useCallback(() => reloadRef.current(), []);
-  const retry = useCallback(() => retryRef.current(), []);
+  const readRef = useRef<(recover: boolean) => Promise<void>>(async () => undefined);
+  const reload = useCallback(() => readRef.current(false), []);
+  const retry = useCallback(() => readRef.current(true), []);
+
   useEffect(() => {
-    let disposed = false, storageFailed = false, runtimeFailed = false;
-    let reading: Promise<void> | undefined, polling: Promise<void> | undefined;
-    let again = false;
-    let fastPolling = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const updateError = () => { if (!disposed) setError(storageFailed || runtimeFailed
-      ? "Request status is temporarily unavailable. Your submitted work continues in the background." : ""); };
-    const read = (): Promise<void> => {
-      if (reading) { again = true; return reading; }
-      reading = Promise.all([loadRequestOperations(), loadTrackedRequests()]).then(([next, store]) => {
-        if (!disposed) {
-          setOperations((current) => JSON.stringify(current) === JSON.stringify(next) ? current : next);
-          setTracked((current) => JSON.stringify(current) === JSON.stringify(store.requests) ? current : store.requests);
-          const now = Date.now();
-          const needsClock = next.some((operation) => !isRequestOperationFinished(operation, store.requests)
-            || getRequestResultVisibleUntil(operation, store.requests) > now - 50_000);
-          if (needsClock && !fastPolling && !polling) {
-            clearTimeout(timer);
-            timer = setTimeout(() => void poll(), 3_000);
-          }
-          if (needsClock || fastPolling) setClock(now);
-          fastPolling = needsClock;
-          storageFailed = false; updateError();
-        }
-      }).catch(() => { storageFailed = true; updateError(); })
-        .finally(() => { reading = undefined; if (again && !disposed) { again = false; void read(); } });
+    let disposed = false, journalRevision = 0, trackingRevision = 0;
+    let reading: Promise<void> | undefined;
+    const unavailable = "Request status is temporarily unavailable. Your submitted work continues in the background.";
+    const read = (recover: boolean): Promise<void> => {
+      if (reading) return reading;
+      const journalAtStart = journalRevision;
+      const trackingAtStart = trackingRevision;
+      // The worker recovers interrupted work and migrates legacy journals on
+      // open. Reuse its response instead of performing a second migration.
+      const journal = () => chrome.storage.local.get(REQUEST_OPERATIONS_LOCAL_KEY)
+        .then((data) => data[REQUEST_OPERATIONS_LOCAL_KEY]);
+      let recoveryFailed = false;
+      const operationsRead = recover
+        ? sendRuntimeMessage<RequestOperationRecord[]>({ action: "getRequestOperations" }, { timeoutMs: 4_000 })
+          .catch(() => { recoveryFailed = true; return journal(); })
+        : journal();
+      reading = Promise.allSettled([operationsRead, loadTrackedRequests()]).then(([next, store]) => {
+        if (disposed) return;
+        // An event that arrived during either read is newer than its snapshot.
+        if (next.status === "fulfilled" && journalRevision === journalAtStart) setOperations(sanitizeRequestOperations(next.value));
+        if (store.status === "fulfilled" && trackingRevision === trackingAtStart) setTracked(store.value.requests);
+        setError(recoveryFailed || next.status === "rejected" || store.status === "rejected" ? unavailable : "");
+      }).catch(() => { if (!disposed) setError(unavailable); }).finally(() => { reading = undefined; });
       return reading;
     };
-    const poll = (): Promise<void> => {
-      if (polling) return polling;
-      clearTimeout(timer);
-      polling = (async () => {
-        try { await sendRuntimeMessage({ action: "getRequestOperations" }, { timeoutMs: 4_000 }); runtimeFailed = false; }
-        catch { runtimeFailed = true; }
-        updateError();
-        if (!disposed) await read();
-      })().finally(() => {
-        polling = undefined;
-        if (!disposed) timer = setTimeout(() => void poll(), fastPolling || storageFailed || runtimeFailed ? 3_000 : 30_000);
-      });
-      return polling;
-    };
-    reloadRef.current = read;
-    retryRef.current = poll;
+    readRef.current = read;
     const changed = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
-      if (area === "local" && (changes[REQUEST_OPERATIONS_LOCAL_KEY] || changes[REQUEST_TRACKING_KEY])) void read();
+      if (area !== "local" || disposed) return;
+      if (changes[REQUEST_OPERATIONS_LOCAL_KEY]) {
+        journalRevision++;
+        setOperations(sanitizeRequestOperations(changes[REQUEST_OPERATIONS_LOCAL_KEY].newValue));
+      }
+      if (changes[REQUEST_TRACKING_KEY]) {
+        trackingRevision++;
+        setTracked(sanitizeTrackedRequestStore(changes[REQUEST_TRACKING_KEY].newValue).requests);
+      }
     };
     chrome.storage.onChanged?.addListener(changed);
-    void read(); void poll();
+    void read(true);
     return () => {
-      disposed = true; clearTimeout(timer); chrome.storage.onChanged?.removeListener(changed);
-      reloadRef.current = retryRef.current = async () => undefined;
+      disposed = true;
+      chrome.storage.onChanged?.removeListener(changed);
+      readRef.current = async () => undefined;
     };
   }, []);
+
+  useEffect(() => {
+    if (!error && !operations.some((operation) => operation.state === "running")) return;
+    // Storage events deliver normal progress immediately. A quiet, interrupted
+    // worker has a recovery path without polling during approval or idle time.
+    const timer = setInterval(() => void retry(), 30_000);
+    return () => clearInterval(timer);
+  }, [operations, error, retry]);
+
+  useEffect(() => {
+    const now = Date.now();
+    const next = nextRequestDisplayChange(operations, tracked, now);
+    if (!next) return;
+    const timer = setTimeout(() => setClock(Date.now()), Math.min(next - now, 2_147_000_000));
+    return () => clearTimeout(timer);
+  }, [operations, tracked, clock]);
+
   return { operations, tracked, error, reload, retry, clock };
 }
 
-export function RequestActivity({ operations, tracked, error, identity = {}, onOpenAccess, mode = "popup", onDismiss, onRetry, getProgress = getRequestItemProgress }: {
+export function RequestActivity({ operations, tracked, error, identity = {}, onOpenAccess, onOpenActivity, mode = "popup", onDismiss, onRetry, getProgress = getRequestItemProgress }: {
   operations: RequestOperationRecord[]; tracked: TrackedPimRequest[]; error?: string;
-  identity?: { tenantId?: string; principalId?: string };
+  identity?: { tenantId?: string; principalId?: string; mismatch?: boolean; label?: string };
   onOpenAccess?: () => void;
+  onOpenActivity?: () => void;
   mode?: "popup" | "history";
   onDismiss?: (id: string) => Promise<void>;
   onRetry?: () => Promise<void>;
@@ -106,25 +121,29 @@ export function RequestActivity({ operations, tracked, error, identity = {}, onO
   const archived = useRef(new Set<string>());
   const [, updateClock] = useState(0);
   const [dismissed, setDismissed] = useState<string[]>([]);
-  const matching = operations.filter((operation) => requestOperationMatchesIdentity(operation, identity));
+  const verified = !!(identity.tenantId && identity.principalId && !identity.mismatch);
+  // Session-only tokens disappear on restart. A pending status can still
+  // reassure the user, but no names, scopes, IDs, notes or actions may leak.
+  const matching = operations.filter((operation) => verified
+    ? requestOperationMatchesIdentity(operation, identity)
+    : mode === "popup" && !isRequestOperationFinished(operation, tracked));
   useEffect(() => {
     const next = { tenantId: identity.tenantId?.toLowerCase(), principalId: identity.principalId?.toLowerCase() };
     const previous = previousIdentity.current;
-    const changed = (previous.tenantId && next.tenantId && previous.tenantId !== next.tenantId)
-      || (previous.principalId && next.principalId && previous.principalId !== next.principalId);
+    const changed = (previous.tenantId && previous.tenantId !== next.tenantId)
+      || (previous.principalId && previous.principalId !== next.principalId) || identity.mismatch;
     if (changed) {
       archived.current.clear(); setDismissed([]); setExpanded(false); setActionError("");
     }
     previousIdentity.current = changed ? next : { tenantId: next.tenantId || previous.tenantId, principalId: next.principalId || previous.principalId };
-  }, [identity.tenantId, identity.principalId]);
+  }, [identity.tenantId, identity.principalId, identity.mismatch]);
   const now = Date.now();
-  const isFinished = (operation: RequestOperationRecord) => isRequestOperationFinished(operation, tracked)
-    && !operation.items?.some((item) => getProgress(operation, item, tracked).pending);
+  const isFinished = (operation: RequestOperationRecord) => isRequestOperationFinished(operation, tracked, getProgress);
   const visible = matching.filter((operation) => mode === "history" ||
     (!isRequestOperationFinished(operation, tracked) || (!operation.popupResultSeenAt && !dismissed.includes(operation.id)
       && (!isFinished(operation) || shouldShowPopupRequest(operation, tracked, now)))));
   useEffect(() => {
-    if (mode !== "popup") return;
+    if (mode !== "popup" || !verified) return;
     const final = matching.filter((operation) => isFinished(operation) && !operation.popupResultSeenAt && !archived.current.has(operation.id));
     if (!final.length) return;
     const deadline = Math.min(...final.map((operation) => getRequestResultVisibleUntil(operation, tracked)));
@@ -138,9 +157,9 @@ export function RequestActivity({ operations, tracked, error, identity = {}, onO
       // the absolute timeout also applies if acknowledgement cannot be saved.
       if (expired.length) void markRequestOperationResultsSeen(expired).catch(() => undefined);
       restoreFocus();
-    }, Math.max(0, deadline - Date.now()));
+    }, Math.max(0, Math.min(2_147_000_000, deadline - Date.now())));
     return () => clearTimeout(timer);
-  }, [operations, tracked, mode, identity.tenantId, identity.principalId, dismissed, getProgress]);
+  }, [operations, tracked, mode, identity.tenantId, identity.principalId, verified, dismissed, getProgress]);
   useEffect(() => { if (!visible.length) setExpanded(false); }, [visible.length]);
   useEffect(() => {
     const element = dialog.current;
@@ -148,6 +167,7 @@ export function RequestActivity({ operations, tracked, error, identity = {}, onO
     else if (!expanded && element?.open) element.close();
   }, [expanded]);
   const dismissResult = async (id: string) => {
+    if (!verified || !matching.some((operation) => operation.id === id && isFinished(operation))) return;
     const restoreFocus = restoreFocusAfterRemoval();
     try {
       if (mode === "history") await onDismiss?.(id);
@@ -169,8 +189,16 @@ export function RequestActivity({ operations, tracked, error, identity = {}, onO
   if (!visible.length && !error && !actionError) return null;
   const summary = mode === "history" && visible.every((operation) => isRequestOperationFinished(operation, tracked))
     ? `${visible.length} recent request${visible.length === 1 ? "" : "s"}` : getRequestActivitySummary(visible, tracked, getProgress);
-  const pending = visible.some((operation) => operation.items?.some((item) => getProgress(operation, item, tracked).pending));
-  return <section className={`request-activity${expanded ? " is-expanded" : ""}${pending ? " has-pending" : ""}`} aria-label="Requests" ref={section}>
+  const states = visible.flatMap((operation) => (operation.items || []).map((item) => getProgress(operation, item, tracked)));
+  const moving = states.some(isMovingRequest);
+  const completed = states.filter((state) => !state.pending && state.status !== "statusUnavailable" && state.status !== "unknown");
+  const count = completed.length;
+  const countLabel = completed.every((state) => state.status === "active" || state.status === "completed") ? "confirmed" : "finished";
+  const progressText = `${count} of ${states.length} ${countLabel}`;
+  const closeDetails = () => {
+    const restoreFocus = restoreFocusAfterRemoval(); dialog.current?.close(); setExpanded(false); restoreFocus();
+  };
+  return <section className={`request-activity${expanded ? " is-expanded" : ""}${moving ? " has-pending" : ""}`} aria-label="Requests" ref={section}>
     <div className="request-activity-heading">
       <span role="status" aria-live="polite">{error ? "Request status temporarily unavailable" : !visible.length ? "Request notice" : summary}</span>
       {visible.length ? <button ref={toggle} className="btn subtle" aria-expanded={expanded} aria-haspopup="dialog" aria-controls={expanded ? "request-activity-dialog" : undefined} onClick={() => {
@@ -183,46 +211,97 @@ export function RequestActivity({ operations, tracked, error, identity = {}, onO
       }}>Dismiss message</button> : null}
     </div>
     {!visible.length ? <p className="request-activity-empty" role="status">{actionError || error}</p> : null}
-    {pending ? <div className="request-activity-progress" role="progressbar" aria-label="Request progress" aria-valuetext={error ? "Request status temporarily unavailable" : summary}><span /></div> : null}
-    {expanded ? <dialog ref={dialog} className="request-activity-dialog" id="request-activity-dialog" aria-label="Request details" onClose={() => setExpanded(false)}>
-      <div className="request-activity-heading"><span>Request details</span><button className="btn subtle" onClick={() => {
-        const restoreFocus = restoreFocusAfterRemoval(); dialog.current?.close(); setExpanded(false); restoreFocus();
-      }}>Hide requests</button></div>
-      {pending ? <div className="request-activity-progress" role="progressbar" aria-label="Request details progress" aria-valuetext={summary}><span /></div> : null}
+    {moving ? <RequestMeter count={count} total={states.length} summary={count ? progressText : summary} /> : null}
+    {expanded && visible.length ? <dialog ref={dialog} className="request-activity-dialog" id="request-activity-dialog"
+      aria-label="Request details" onClose={() => setExpanded(false)}>
+      <header className="request-dialog-header">
+        <button type="button" className="btn subtle" aria-label="Hide requests" title="Hide requests" onClick={closeDetails}>
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M19 12H5m7 7-7-7 7-7" /></svg>
+        </button>
+        <div>
+          <h2>{mode === "history" ? "Request history" : moving ? "Request progress" : "Request details"}</h2>
+          {verified && identity.label ? <p title={identity.label}>{identity.label}</p> : null}
+        </div>
+        {verified && states.length > 1 ? <span className="request-result-label" role="status">{progressText}</span> : null}
+      </header>
       <div className="request-activity-details" id="request-activity-details">
-      <p className="muted">{mode === "popup" ? "Requests continue when you close this popup. Completed notices clear automatically after 10 seconds. Full history stays in Activity & Usage." : "Request journal, including completed results and their original parameters."}</p>
-      {error || actionError ? <p role="status">{actionError || error}</p> : null}
-      {visible.map((operation) => {
-        const progress = (operation.items || []).map((item) => getProgress(operation, item, tracked));
-        const canDismiss = isFinished(operation);
-        const verb = operation.kind === "extension" ? "Extend" : operation.action === "activate" ? "Activate" : "Deactivate";
-        return <article key={operation.id} className="request-activity-card" data-operation-id={operation.id} aria-label={`${verb} ${operation.bundleName || operation.items?.[0]?.itemName || "request"}`}>
-          <strong>{verb}{operation.bundleName ? ` bundle ${operation.bundleName}` : ""}{operation.itemIds.length > 1 ? ` · ${operation.itemIds.length} items` : ""}</strong>
-          <time dateTime={new Date(operation.startedAt).toISOString()}>{new Date(operation.startedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>
-          <ul>{operation.items?.map((item, index) => <li key={item.itemId}>
-            <span><strong>{item.itemName}</strong><span className="muted"> · {item.scopeLabel || "Scope unavailable"}{operation.durationHours ? ` · ${formatExtensionDuration(operation.durationHours)}` : ""}</span></span>
-            <span className={`request-result-label ${progress[index].attention ? "request-attention" : "muted"}`}>{progress[index].label}</span>
-          </li>)}</ul>
-          <details><summary>Parameters and result</summary><dl>
-            <dt>Tenant</dt><dd>{operation.tenantId || "Unavailable"}</dd>
-            <dt>Account ID</dt><dd>{operation.principalId || "Unavailable"}</dd>
-            {operation.scheduledStartAt ? <><dt>Starts</dt><dd>{new Date(operation.scheduledStartAt).toLocaleString()}</dd></> : null}
-            {operation.justification ? <><dt>Justification</dt><dd>{operation.justification}</dd></> : null}
-            {operation.ticketInfo?.ticketNumber ? <><dt>Ticket</dt><dd>{operation.ticketInfo.ticketSystem} · {operation.ticketInfo.ticketNumber}</dd></> : null}
-            {operation.waitingForAccess ? <><dt>Resume before</dt><dd>{new Date(operation.startedAt + 15 * 60_000).toLocaleTimeString()}</dd></> : null}
-            <dt>Operation ID</dt><dd>{operation.id}</dd>
-          </dl>
-          {operation.error ? <p>{operation.error}</p> : null}
-          {operation.items?.map((item) => <div key={item.itemId}>
-            {item.requestId ? <p>{item.itemName}: Microsoft request {item.requestId}</p> : null}
-            {item.scopeId ? <p>{item.itemName}: scope {item.scopeId}{item.accessId ? ` · ${item.accessId}` : ""}</p> : null}
-            {item.error || item.result?.error ? <p className="request-attention">{item.itemName}: {formatLoadMessages([sanitizeErrorMessage(item.error || item.result?.error)])[0]}</p> : null}
-          </div>)}
-          </details>
-          {progress.some((item) => item.attention) && onOpenAccess ? <button className="btn subtle" onClick={onOpenAccess}>Access details</button> : null}
-          {canDismiss && (mode === "popup" || onDismiss) ? <button className="btn subtle" onClick={() => void dismissResult(operation.id)}>Dismiss result</button> : null}
-        </article>;
-      })}
-    </div></dialog> : null}
+        {error || actionError ? <p className="request-attention" role="status">{actionError || error}</p> : null}
+        {moving ? <div className="request-next-step">
+          <strong>{states.some((progress) => progress.status === "provisioning" || progress.status === "submitted")
+            ? "Confirming access with Microsoft" : "Sending your request"}</strong>
+          <RequestMeter details count={count} total={states.length} summary={count ? progressText : summary} />
+          <p>It’s safe to close this {mode === "history" ? "page" : "popup"}. Requests continue in the background.</p>
+        </div> : null}
+        {!verified ? <div className="request-identity-notice">
+          <strong>Reconnect to view request details</strong>
+          <p>Use the original Microsoft account and tenant to see names and parameters.</p>
+          <p role="status">{[...new Set(states.map((state) => state.label))].join(" · ")}</p>
+          {onOpenAccess ? <button className="btn subtle" onClick={onOpenAccess}>Access details</button> : null}
+        </div> : visible.map((operation) => {
+          const progress = (operation.items || []).map((item) => getProgress(operation, item, tracked));
+          const verb = operation.kind === "extension" ? "Extend" : operation.action === "activate" ? "Activate" : "Deactivate";
+          const submitted = new Date(operation.startedAt).toISOString();
+          const submittedAt = formatLocalDateTime(submitted);
+          return <article key={operation.id} className="request-activity-card" data-operation-id={operation.id}
+            aria-label={`${verb} ${operation.bundleName || operation.items?.[0]?.itemName || "request"}`}>
+            <div className="request-operation-heading">
+              <strong>{verb}{operation.bundleName ? ` bundle ${operation.bundleName}` : ""}</strong>
+              {operation.itemIds.length > 1 ? <span>{operation.itemIds.length} items</span> : null}
+            </div>
+            <ul>{operation.items?.map((item, index) => {
+              const state = progress[index];
+              const source = item.itemType === "directoryRole" ? "Entra" : item.itemType === "pimGroup" ? "PIM group" : "Azure";
+              const scope = item.itemType === "directoryRole" && item.scopeId === "/" ? "Entire tenant" : item.scopeLabel || "Scope unavailable";
+              const success = state.status === "active" || state.status === "completed";
+              return <li key={item.itemId}>
+                <AccessIcon type={item.itemType} tile />
+                <span className="request-item-name"><strong>{item.itemName}</strong><small>{source} · {scope}</small></span>
+                <span className={`request-result-label${state.attention ? " request-attention" : success ? " is-success" : ""}`}>{state.label}</span>
+              </li>;
+            })}</ul>
+            <div className="request-parameters">
+              <p>{operation.durationHours ? <><strong>{formatExtensionDuration(operation.durationHours)}</strong> · </> : null}
+                Submitted <time dateTime={submitted} title={submittedAt}>
+                  {mode === "history" ? submittedAt : submittedAt.slice(-5)}
+                </time>
+              </p>
+              {operation.scheduledStartAt ? <p>Starts {formatLocalDateTime(operation.scheduledStartAt)}</p> : null}
+              {operation.justification && mode === "popup" ? <p className="request-justification">{operation.justification}</p> : null}
+              <details><summary>Parameters and result</summary><dl>
+                <dt>Tenant</dt><dd>{operation.tenantId}</dd>
+                <dt>Account ID</dt><dd>{operation.principalId}</dd>
+                {operation.justification && mode === "history" ? <><dt>Justification</dt><dd>{operation.justification}</dd></> : null}
+                {operation.ticketInfo?.ticketNumber ? <><dt>Ticket</dt><dd>{[operation.ticketInfo.ticketSystem, operation.ticketInfo.ticketNumber].filter(Boolean).join(" · ")}</dd></> : null}
+                {operation.waitingForAccess ? <><dt>Resume before</dt><dd>{new Date(operation.startedAt + 15 * 60_000).toLocaleTimeString()}</dd></> : null}
+                <dt>Operation ID</dt><dd>{operation.id}</dd>
+              </dl>
+              {operation.error ? <p>{sanitizeErrorMessage(operation.error)}</p> : null}
+              {operation.items?.map((item) => <div key={item.itemId}>
+                {item.requestId ? <p>{item.itemName}: Microsoft request {item.requestId}</p> : null}
+                {item.scopeId ? <p>{item.itemName}: scope {item.scopeId}{item.accessId ? ` · ${item.accessId}` : ""}</p> : null}
+                {item.error || item.result?.error ? <p className="request-attention">{item.itemName}: {formatLoadMessages([sanitizeErrorMessage(item.error || item.result?.error)])[0]}</p> : null}
+              </div>)}
+              </details>
+            </div>
+            {progress.some((item) => item.attention) && onOpenAccess ? <button className="btn subtle" onClick={onOpenAccess}>Access details</button> : null}
+            {isFinished(operation) && (mode === "popup" || onDismiss) ? <button className="btn subtle" onClick={() => void dismissResult(operation.id)}>Dismiss result</button> : null}
+          </article>;
+        })}
+      </div>
+      <footer className="request-dialog-footer">
+        {onOpenActivity ? <button className="btn subtle" onClick={onOpenActivity}>View activity</button> : null}
+        <button className="btn primary" onClick={closeDetails}>{mode === "history" ? "Close" : "Back to roles"}</button>
+      </footer>
+    </dialog> : null}
   </section>;
+}
+
+function RequestMeter({ count, total, summary, details }: { count: number; total: number; summary: string; details?: boolean }) {
+  // Before the first result there is no measured fraction to display.
+  const determinate = count > 0 && total > 1;
+  return <div className="request-activity-progress" role="progressbar"
+    aria-label={details ? "Request details progress" : "Request progress"} aria-valuetext={summary}
+    aria-valuemin={0} aria-valuemax={total} aria-valuenow={determinate ? count : undefined}>
+    <span style={determinate ? { width: `${count / total * 100}%` } : undefined} />
+  </div>;
 }

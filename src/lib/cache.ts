@@ -10,7 +10,8 @@ import type {
   TargetActivationCache
 } from "./types";
 import { createStorageMutationLock } from "./storageMutation";
-import { getActivationItemIdentity } from "./activationIdentity";
+import { getAssignmentStatus } from "./pim";
+import { getActivationItemIdentity, getActivationRecordKey } from "./activationIdentity";
 
 export const DATA_CACHE_KEY = "quickPimDataCache.v1";
 export const DEFAULT_ELIGIBLE_CACHE_TTL_MS = 30 * 60 * 1000;
@@ -32,7 +33,7 @@ const MAX_CACHE_ERROR_LENGTH = 500;
 const MAX_DATE_EPOCH_MS = 8_640_000_000_000_000;
 const MAX_FUTURE_CLOCK_SKEW_MS = 5 * 60_000;
 
-const ITEM_STATUSES = new Set(["eligible", "active", "pendingApproval"]);
+const ITEM_STATUSES = new Set(["eligible", "active", "pendingApproval", "scheduled"]);
 const ASSIGNMENT_TYPES = new Set(["activated", "assigned", "unknown"]);
 const DIAGNOSTIC_OPERATIONS = new Set<AccessDiagnosticOperation>([
   "eligible",
@@ -129,34 +130,116 @@ export async function saveDataCache(cache: QuickPimDataCache): Promise<void> {
   });
 }
 
+// Read the latest source inside the lock. Other sources, row checks, and
+// invalidations may all have changed while Microsoft was answering.
+export async function saveTargetRefresh(
+  target: AccessSetupTarget,
+  cacheKey: string,
+  startedAt: number,
+  results: Partial<Record<CacheBucket, ActivationDataResult>>,
+  reusedNamesAt?: number
+): Promise<void> {
+  await withDataCacheMutationLock(async () => {
+    const current = await loadDataCache();
+    const fetchedAt = Date.now();
+    let updated = current;
+    for (const bucket of ["eligible", "active"] as const) {
+      const result = results[bucket];
+      if (!result) continue;
+      const entry = getTargetEntry(current, bucket, target);
+      if ((entry?.refreshStartedAt ?? entry?.fetchedAt ?? 0) > startedAt) continue;
+      updated = updateCacheFromTargetResults(updated, bucket, [target], { [target]: result }, fetchedAt, { [target]: cacheKey }, startedAt);
+      const saved = getTargetEntry(updated, bucket, target);
+      if (saved && !result.errors.length && reusedNamesAt) saved.namesFetchedAt = reusedNamesAt;
+    }
+    if (updated !== current) await chrome.storage.local.set({ [DATA_CACHE_KEY]: sanitizeDataCache(updated) });
+  });
+}
+
+export async function saveRefreshedPolicies(
+  target: AccessSetupTarget,
+  cacheKey: string,
+  startedAt: number,
+  items: ActivationItem[],
+  diagnostic: AccessDiagnostic
+): Promise<void> {
+  const policies = new Map(items.map((item) => [rowKey(item), item]));
+  await withDataCacheMutationLock(async () => {
+    const cache = await loadDataCache();
+    const eligible = cache.eligibleByTarget?.[target];
+    if (!eligible || eligible.cacheKey !== cacheKey || eligible.refreshStartedAt !== startedAt || eligible.errors.length || !eligible.fetchedAt) return;
+    // The eligibility revision owns policy details. Keep the latest status,
+    // including any single-row updates that arrived since the policy request.
+    for (const key of ["eligibleByTarget", "activeByTarget"] as const) {
+      const entry = cache[key]?.[target];
+      if (!entry || entry.cacheKey !== cacheKey || entry.errors.length || !entry.fetchedAt) continue;
+      entry.items = entry.items.map((item) => {
+        const policy = policies.get(rowKey(item));
+        if (!policy) return item;
+        return { ...item, activationPolicyState: policy.activationPolicyState, activationRequirements: policy.activationRequirements };
+      });
+      entry.diagnostics = mergeDiagnostics(entry.diagnostics, [diagnostic]);
+    }
+    await chrome.storage.local.set({ [DATA_CACHE_KEY]: sanitizeDataCache(cache) });
+  });
+}
+
 export async function clearDataCache(): Promise<void> {
   await withDataCacheMutationLock(() => chrome.storage.local.remove(DATA_CACHE_KEY));
 }
 
-export function replaceApprovalOverlay(items: ActivationItem[], item: ActivationItem, activeItem?: ActivationItem): ActivationItem[] {
+export function replaceApprovalOverlay(items: ActivationItem[], item: ActivationItem, replacement?: ActivationItem): ActivationItem[] {
   const identity = getActivationItemIdentity(item);
-  const remaining = items.filter((candidate) => !(candidate.status === "pendingApproval"
-    && candidate.principalId.toLowerCase() === item.principalId.toLowerCase()
-    && getActivationItemIdentity(candidate) === identity
-    && (!candidate.pendingApprovalRequestId
-      || candidate.pendingApprovalRequestId.toLowerCase() === item.pendingApprovalRequestId?.toLowerCase())));
-  return activeItem ? [...remaining, activeItem] : remaining;
+  const remaining = items.filter((candidate) => {
+    if (candidate.status !== "pendingApproval" && candidate.status !== "scheduled") return true;
+    if (candidate.principalId.toLowerCase() !== item.principalId.toLowerCase()
+      || getActivationItemIdentity(candidate) !== identity) return true;
+    if (candidate.pendingApprovalRequestId) {
+      return candidate.pendingApprovalRequestId.toLowerCase() !== item.pendingApprovalRequestId?.toLowerCase();
+    }
+    if (candidate.status !== item.status) return true;
+    // The instance can omit the request ID and use a different ISO offset.
+    return candidate.status === "scheduled"
+      && Date.parse(candidate.activeFrom || "") !== Date.parse(item.activeFrom || "");
+  });
+  return replacement ? [...remaining, replacement] : remaining;
 }
 
 export async function saveApprovalOverlay(item: ActivationItem, activeItem: ActivationItem | undefined, startedAt: number): Promise<void> {
   await withDataCacheMutationLock(async () => {
     const cache = await loadDataCache();
     const entry = cache.activeByTarget?.[item.type];
-    if (!entry || Math.max(entry.fetchedAt, entry.refreshStartedAt || 0) > startedAt) return;
+    const key = rowKey(item);
+    if (!entry || (entry.refreshStartedAt ?? entry.fetchedAt) > startedAt || (entry.rowCheckedAt?.[key] ?? 0) > startedAt) return;
     const tenantId = getCachedTenantId(entry.cacheKey, item.type, item.principalId);
     if (!tenantId || tenantId.toLowerCase() !== item.tenantId?.toLowerCase()) return;
     const items = replaceApprovalOverlay(entry.items, item, activeItem);
-    if (items.length !== entry.items.length || activeItem) {
-      await chrome.storage.local.set({ [DATA_CACHE_KEY]: {
-        ...cache, activeByTarget: { ...cache.activeByTarget, [item.type]: { ...entry, items } }
-      } });
-    }
+    const rowCheckedAt = { ...entry.rowCheckedAt, [key]: startedAt };
+    await chrome.storage.local.set({ [DATA_CACHE_KEY]: sanitizeDataCache({
+      ...cache, activeByTarget: { ...cache.activeByTarget, [item.type]: { ...entry, items, rowCheckedAt } }
+    }) });
   });
+}
+
+function rowKey(item: ActivationItem): string {
+  return JSON.stringify([item.principalId.toLowerCase(), getActivationItemIdentity(item)]);
+}
+
+function retainNewerChecks(current: CachedActivationEntry | undefined, incoming: CachedActivationEntry): CachedActivationEntry {
+  if (!current?.rowCheckedAt || current.cacheKey !== incoming.cacheKey) return incoming;
+  const startedAt = incoming.refreshStartedAt ?? incoming.fetchedAt;
+  const newer = new Map(Object.entries(current.rowCheckedAt).filter(([key, time]) =>
+    time >= startedAt && time >= (incoming.rowCheckedAt?.[key] || 0)
+  ));
+  if (!newer.size) return incoming;
+  return {
+    ...incoming,
+    items: [
+      ...incoming.items.filter((item) => !newer.has(rowKey(item))),
+      ...current.items.filter((item) => newer.has(rowKey(item)))
+    ],
+    rowCheckedAt: { ...incoming.rowCheckedAt, ...Object.fromEntries(newer) }
+  };
 }
 
 export async function invalidateActiveCacheTargets(
@@ -322,7 +405,7 @@ export function getTargetCacheStatus(options: {
     return {
       target: options.target,
       entry: markDiagnosticsFromCache({ ...prepared.entry, errors: [] }, true),
-      isFresh: !prepared.removedExpiredItems
+      isFresh: !prepared.needsRefresh
         && isCacheEntryFresh(exactEntry, options.freshTtlMs, now, options.cacheKey),
       isUsable: true
     };
@@ -344,13 +427,17 @@ export function getTargetCacheStatus(options: {
     };
   }
 
-  const legacyEntry = getLegacyTargetEntry(options.cache, options.bucket, options.target);
+  // Only an explicitly matched legacy account may seed a missing source.
+  // A stale or invalidated per-source entry supersedes the aggregate.
+  const legacyEntry = !entry && options.legacyCacheKey
+    ? getLegacyTargetEntry(options.cache, options.bucket, options.target)
+    : undefined;
   if (isCacheSnapshotUsable(legacyEntry, usableTtlMs, now, options.legacyCacheKey)) {
     const prepared = prepareTargetCacheEntry(legacyEntry, options.bucket, now);
     return {
       target: options.target,
       entry: markDiagnosticsFromCache({ ...prepared.entry, errors: [] }, true),
-      isFresh: !prepared.removedExpiredItems
+      isFresh: !prepared.needsRefresh
         && isCacheEntryFresh(legacyEntry, options.freshTtlMs, now, options.legacyCacheKey),
       isUsable: true
     };
@@ -363,20 +450,27 @@ function prepareTargetCacheEntry(
   entry: CachedActivationEntry,
   bucket: CacheBucket,
   now: number
-): { entry: CachedActivationEntry; removedExpiredItems: boolean } {
+): { entry: CachedActivationEntry; needsRefresh: boolean } {
   if (bucket !== "active") {
-    return { entry, removedExpiredItems: false };
+    return { entry, needsRefresh: false };
   }
 
-  const items = entry.items.filter((item) => {
-    if (item.status !== "active" || !item.activeUntil) return true;
-    const activeUntil = Date.parse(item.activeUntil);
-    return !Number.isFinite(activeUntil) || activeUntil > now;
+  let needsRefresh = false;
+  const items = entry.items.flatMap<ActivationItem>((item) => {
+    if (item.status !== "active" && item.status !== "scheduled") return item;
+    if (item.activeUntil && Date.parse(item.activeUntil) <= now) return [];
+    if (item.status === "scheduled") {
+      if (Date.parse(item.activeFrom || "") <= now) needsRefresh = true;
+      return item;
+    }
+    // Older caches could label a future instance active before its start.
+    const status = getAssignmentStatus(item.activeFrom, item.activeAssignmentType, now);
+    if (status === "active") return item;
+    needsRefresh = true;
+    return status ? { ...item, status } : [];
   });
   const removedCount = entry.items.length - items.length;
-  if (!removedCount) {
-    return { entry, removedExpiredItems: false };
-  }
+  if (!removedCount && !needsRefresh) return { entry, needsRefresh: false };
 
   return {
     entry: {
@@ -386,13 +480,14 @@ function prepareTargetCacheEntry(
         ? { totalItems: Math.max(0, entry.totalItems - removedCount) }
         : {})
     },
-    removedExpiredItems: true
+    needsRefresh: true
   };
 }
 
 function markCacheEntryInvalid(entry: CachedActivationEntry, invalidatedAt: number): CachedActivationEntry {
   return {
     ...entry,
+    namesFetchedAt: entry.namesFetchedAt ?? entry.fetchedAt,
     fetchedAt: 0,
     refreshStartedAt: Math.max(entry.refreshStartedAt || 0, invalidatedAt)
   };
@@ -465,7 +560,7 @@ export function updateCacheFromTargetResults(
     }
     const previous = nextByTarget[target];
     const diagnostics = result.diagnostics?.filter((item) => item.target === target);
-    const failed = Boolean(result.errors?.length) && !diagnostics?.some((item) => item.success);
+    const failed = Boolean(result.errors?.length) && !diagnostics?.some((item) => item.operation === bucket && item.success);
     if (failed && previous && previous.cacheKey === cacheKeys[target]) {
       nextByTarget[target] = {
         ...previous,
@@ -475,14 +570,14 @@ export function updateCacheFromTargetResults(
       };
       continue;
     }
-    nextByTarget[target] = {
+    nextByTarget[target] = retainNewerChecks(previous, {
       items: result.items.filter((item) => item.type === target),
       errors: result.errors || [],
       diagnostics: result.diagnostics,
       fetchedAt: failed ? 0 : fetchedAt,
       refreshStartedAt,
       cacheKey: cacheKeys[target]
-    };
+    });
   }
 
   return {
@@ -548,7 +643,7 @@ function getLegacyTargetEntry(cache: QuickPimDataCache, bucket: CacheBucket, tar
 }
 
 function dedupeItems(items: CachedActivationEntry["items"]): CachedActivationEntry["items"] {
-  return [...new Map(items.map((item) => [item.id, item])).values()];
+  return [...new Map(items.map((item) => [getActivationRecordKey(item, item.id), item])).values()];
 }
 
 function mergeTargetCache(
@@ -579,6 +674,9 @@ function chooseCacheEntry(
   }
 
   if (incoming.cacheKey === current.cacheKey) {
+    if (!current.fetchedAt && !current.errors.length && current.refreshStartedAt
+        && current.refreshStartedAt >= (incoming.refreshStartedAt ?? incoming.fetchedAt)) return current;
+    incoming = retainNewerChecks(current, incoming);
     const currentUsable = isUsableCacheEntry(current);
     const incomingUsable = isUsableCacheEntry(incoming);
     if (currentUsable !== incomingUsable) {
@@ -641,7 +739,7 @@ function sanitizeCacheEntry(value: unknown, expectedTarget: AccessSetupTarget | 
   const items = inputItems.flatMap((candidate) => {
     const item = sanitizeCachedActivationItem(candidate, cacheKey);
     if (!item || (expectedTarget && item.type !== expectedTarget)) return [];
-    const key = item.id.toLowerCase();
+    const key = getActivationRecordKey(item, item.id.toLowerCase());
     if (seen.has(key)) return [];
     seen.add(key);
     return [item];
@@ -653,6 +751,14 @@ function sanitizeCacheEntry(value: unknown, expectedTarget: AccessSetupTarget | 
     ? value.diagnostics.slice(-MAX_CACHE_INPUT_DIAGNOSTICS).flatMap((diagnostic) => sanitizeDiagnostic(diagnostic, now) || []).slice(-MAX_CACHE_DIAGNOSTICS)
     : undefined;
   const rawRefreshStartedAt = getFiniteTimestamp(typeof value.refreshStartedAt === "number" ? value.refreshStartedAt : undefined);
+  const namesFetchedAt = getFiniteTimestamp(typeof value.namesFetchedAt === "number" ? value.namesFetchedAt : undefined);
+  const rowCheckedAt = isRecord(value.rowCheckedAt)
+    ? Object.fromEntries(Object.entries(value.rowCheckedAt).slice(-MAX_CACHE_ITEMS).filter((entry): entry is [string, number] => {
+      const [key, time] = entry;
+      return key.length <= MAX_CACHE_KEY_LENGTH && typeof time === "number" && Number.isSafeInteger(time)
+        && time > 0 && time <= now + MAX_FUTURE_CLOCK_SKEW_MS;
+    }))
+    : undefined;
   const refreshStartedAt = rawRefreshStartedAt !== undefined && rawRefreshStartedAt <= now + MAX_FUTURE_CLOCK_SKEW_MS
     ? rawRefreshStartedAt
     : undefined;
@@ -668,7 +774,9 @@ function sanitizeCacheEntry(value: unknown, expectedTarget: AccessSetupTarget | 
     items,
     errors: boundedErrors,
     fetchedAt,
+    ...(namesFetchedAt && namesFetchedAt <= now + MAX_FUTURE_CLOCK_SKEW_MS ? { namesFetchedAt } : {}),
     ...(refreshStartedAt !== undefined ? { refreshStartedAt } : {}),
+    ...(rowCheckedAt && Object.keys(rowCheckedAt).length ? { rowCheckedAt } : {}),
     ...(cacheKey ? { cacheKey } : {}),
     ...(diagnostics?.length ? { diagnostics } : {}),
     ...(truncated ? { truncated: true, totalItems } : {})
@@ -683,6 +791,8 @@ function sanitizeCachedActivationItem(value: unknown, cacheKey?: string): Activa
   const principalId = sanitizeIdentityString(value.principalId, 256);
   const scopeLabel = sanitizeRequiredString(value.scopeLabel);
   if (!id || !sourceName || !displayName || principalId === undefined || !scopeLabel) return undefined;
+  const activeFrom = sanitizeTimestamp(value.activeFrom);
+  if (value.status === "scheduled" && !activeFrom) return undefined;
   const activationPolicyState = value.activationPolicyState === "pending" || value.activationPolicyState === "ready"
     ? value.activationPolicyState as "pending" | "ready"
     : undefined;
@@ -696,12 +806,12 @@ function sanitizeCachedActivationItem(value: unknown, cacheKey?: string): Activa
     principalId,
     scopeLabel,
     status: value.status as ActivationItem["status"],
-    ...(value.status === "pendingApproval" && sanitizeIdentityString(value.pendingApprovalRequestId, 512)
+    ...((value.status === "pendingApproval" || value.status === "scheduled") && sanitizeIdentityString(value.pendingApprovalRequestId, 512)
       ? { pendingApprovalRequestId: sanitizeIdentityString(value.pendingApprovalRequestId, 512) } : {}),
     ...(tenantId ? { tenantId } : {}),
     ...(sanitizeOptionalString(value.sourceScopeLabel) ? { sourceScopeLabel: sanitizeOptionalString(value.sourceScopeLabel) } : {}),
     ...(ASSIGNMENT_TYPES.has(String(value.activeAssignmentType)) ? { activeAssignmentType: value.activeAssignmentType as ActivationItem["activeAssignmentType"] } : {}),
-    ...(sanitizeTimestamp(value.activeFrom) ? { activeFrom: sanitizeTimestamp(value.activeFrom) } : {}),
+    ...(activeFrom ? { activeFrom } : {}),
     ...(sanitizeTimestamp(value.activeUntil) ? { activeUntil: sanitizeTimestamp(value.activeUntil) } : {}),
     ...(sanitizeIdentityString(value.assignmentScheduleId) ? { assignmentScheduleId: sanitizeIdentityString(value.assignmentScheduleId) } : {}),
     ...(sanitizeIdentityString(value.assignmentScheduleInstanceId) ? { assignmentScheduleInstanceId: sanitizeIdentityString(value.assignmentScheduleInstanceId) } : {}),

@@ -1,3 +1,4 @@
+import { extensionChannel } from "./extensionChannel";
 import { chromium, expect, test, type BrowserContext, type Page, type Worker } from "@playwright/test";
 import path from "node:path";
 import { rm } from "node:fs/promises";
@@ -23,7 +24,7 @@ test.beforeEach(async ({}, testInfo) => {
 });
 async function launchBrowser(): Promise<BrowserContext> {
   return chromium.launchPersistentContext(profilePath, {
-    channel: "chromium", headless: true, offline: true,
+    channel: extensionChannel, headless: true, offline: true,
     args: [`--disable-extensions-except=${path.resolve("dist")}`, `--load-extension=${path.resolve("dist")}`]
   });
 }
@@ -123,8 +124,8 @@ async function requestDisable(page: Page, item: PimGroupItem): Promise<void> {
   const row = page.locator(".role-row").filter({ hasText: item.displayName });
   await expect(row).toBeVisible();
   await row.locator('input[type="checkbox"]').check();
-  await page.getByRole("button", { name: /Continue/ }).click();
-  await page.getByRole("button", { name: "Disable 1 selected", exact: true }).click();
+  await page.getByRole("button", { name: /^Review (de)?activation$/ }).click();
+  await page.getByRole("button", { name: "Disable 1 item", exact: true }).click();
   await expect(page.getByRole("button", { name: /Retry automatically at/ })).toBeVisible();
 }
 

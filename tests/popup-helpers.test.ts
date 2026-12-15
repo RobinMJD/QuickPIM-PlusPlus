@@ -98,6 +98,58 @@ describe("popup action helpers", () => {
     );
   });
 
+  test("shows the nearest scheduled activation as pending without offering an action", () => {
+    const now = Date.now();
+    const next: ActivationItem = {
+      ...eligibleRole,
+      status: "scheduled",
+      activeFrom: new Date(now + 60_000).toISOString(),
+      activeUntil: new Date(now + 61 * 60_000).toISOString(),
+      pendingApprovalRequestId: "next-request"
+    };
+    const later: ActivationItem = {
+      ...next,
+      activeFrom: new Date(now + 2 * 3600_000).toISOString(),
+      activeUntil: new Date(now + 3 * 3600_000).toISOString(),
+      pendingApprovalRequestId: "later-request"
+    };
+    for (const overlays of [[later, next], [next, later]]) {
+      const rows = mergeEligibleWithActive([eligibleRole], overlays);
+      expect(rows).toMatchObject([next]);
+      expect(formatActivationItemStatusLabel(rows[0])).toBe("Scheduled");
+      expect(getRowActionState(rows[0], now).selectable).toBe(false);
+      expect(shouldShowRemainingActivationTime(rows[0], true, now)).toBe(false);
+      expect(applyQuickFilters(rows, ["active"])).toEqual([]);
+      expect(getBundlePreflight({ id: "bundle:reader", name: "Reader", itemIds: [eligibleRole.id] }, rows, ""))
+        .toMatchObject({ readyCount: 0, alreadyActiveCount: 0, pendingApprovalCount: 1, isBlocked: true });
+    }
+  });
+
+  test("keeps a current PIM activation visible ahead of a scheduled continuation", () => {
+    const now = Date.now();
+    const current: ActivationItem = {
+      ...eligibleRole,
+      status: "active",
+      activeAssignmentType: "activated",
+      assignmentScheduleId: "current-schedule",
+      activeFrom: new Date(now - 60_000).toISOString(),
+      activeUntil: new Date(now + 60_000).toISOString()
+    };
+    const continuation: ActivationItem = {
+      ...eligibleRole,
+      status: "scheduled",
+      pendingApprovalRequestId: "continuation",
+      activeFrom: new Date(now + 61_000).toISOString(),
+      activeUntil: new Date(now + 3600_000).toISOString()
+    };
+    for (const overlays of [[current, continuation], [continuation, current]]) {
+      const rows = mergeEligibleWithActive([eligibleRole], overlays);
+      expect(rows).toMatchObject([current]);
+      expect(rows[0].pendingApprovalRequestId).toBeUndefined();
+      expect(getRowActionState(rows[0], now)).toMatchObject({ mode: "deactivate", selectable: true });
+    }
+  });
+
   test("matches Microsoft role identities case-insensitively and prefers a PIM activation over assigned access", () => {
     const eligible = {
       ...eligibleRole,

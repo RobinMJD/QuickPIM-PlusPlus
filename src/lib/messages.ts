@@ -24,8 +24,8 @@ export type QuickPimMessage =
   | { action: "resetExtensionData" }
   | { action: "getActivationItems"; targets?: AccessSetupTarget[] }
   | { action: "getActiveItems"; targets?: AccessSetupTarget[] }
-  | { action: "getActivationSnapshot"; targets?: AccessSetupTarget[]; detail?: "core" | "full" }
-  | { action: "enrichActivationPolicies"; items: ActivationItem[] }
+  | { action: "getActivationSnapshot"; targets?: AccessSetupTarget[]; detail?: "core" | "full"; refresh?: "stale" | "all" | "status" }
+  | { action: "enrichActivationPolicies"; items: ActivationItem[]; refreshStartedAt?: number }
   | { action: "refreshTrackedRequests"; requestIds?: string[] }
   | { action: "refreshApprovalStatus"; requestId: string; item: ActivationItem }
   | { action: "clearTrackedRequests" }
@@ -109,6 +109,9 @@ export function validateQuickPimMessage(message: unknown): QuickPimMessage {
     return {
       action: message.action,
       targets: sanitizeTargets(message.targets),
+      ...(message.action === "getActivationSnapshot" && (message.refresh === "stale" || message.refresh === "all" || message.refresh === "status")
+        ? { refresh: message.refresh }
+        : {}),
       ...(message.action === "getActivationSnapshot" && (message.detail === "core" || message.detail === "full")
         ? { detail: message.detail }
         : {})
@@ -222,7 +225,7 @@ export function validateQuickPimMessage(message: unknown): QuickPimMessage {
     return {
       action: "refreshApprovalStatus",
       requestId: sanitizeSingleRequestId(message.requestId),
-      item: validateActivationItem(message.item, "pendingApproval")
+      item: validateActivationItem(message.item, isRecord(message.item) && message.item.status === "scheduled" ? "scheduled" : "pendingApproval")
     };
   }
 
@@ -288,6 +291,12 @@ export function validateQuickPimMessage(message: unknown): QuickPimMessage {
     }
     const items = message.items.map((item) => validateActivationItemForPolicy(item));
     assertUniqueActivationItems(items);
+    if (message.refreshStartedAt !== undefined) {
+      if (!Number.isSafeInteger(message.refreshStartedAt) || Number(message.refreshStartedAt) <= 0) {
+        throw new Error("Policy refresh revision is invalid.");
+      }
+      return { action: "enrichActivationPolicies", items, refreshStartedAt: Number(message.refreshStartedAt) };
+    }
     return { action: "enrichActivationPolicies", items };
   }
 
@@ -368,7 +377,7 @@ export function validateQuickPimMessage(message: unknown): QuickPimMessage {
 }
 
 function validateActivationItemForPolicy(value: unknown): ActivationItem {
-  if (!isRecord(value) || (value.status !== "eligible" && value.status !== "active" && value.status !== "pendingApproval")) {
+  if (!isRecord(value) || (value.status !== "eligible" && value.status !== "active" && value.status !== "pendingApproval" && value.status !== "scheduled")) {
     throw new Error("Policy enrichment items are invalid.");
   }
   return validateActivationItem(value, value.status);

@@ -29,6 +29,8 @@ describe("shared Chromium Store packaging", () => {
     mkdirSync(releaseDir);
     writeFileSync(join(distDir, "manifest.json"), JSON.stringify({ manifest_version: 3, version }));
     writeFileSync(join(distDir, "popup.html"), "<!doctype html>");
+    mkdirSync(join(distDir, "img", "lucide"), { recursive: true });
+    writeFileSync(join(distDir, "img", "lucide", "LICENSE.txt"), "Icon license");
     const legacyChrome = join(releaseDir, `quickpim-plusplus-v${version}-chrome-webstore.zip`);
     const legacyEdge = join(releaseDir, `quickpim-plusplus-v${version}-edge-addons.zip`);
     writeFileSync(legacyChrome, "stale");
@@ -62,6 +64,9 @@ describe("shared Chromium Store packaging", () => {
     try {
       expect(() => packageStores({ distDir, releaseDir, version })).toThrow(/unsafe or unwanted entry/i);
       rmSync(join(distDir, "background.js.map"));
+      writeFileSync(join(distDir, "debug.txt"), "debug");
+      expect(() => packageStores({ distDir, releaseDir, version })).toThrow(/unsafe or unwanted entry/i);
+      rmSync(join(distDir, "debug.txt"));
       expect(() => packageStores({ distDir, releaseDir, version })).toThrow(/missing manifest-referenced file/i);
     } finally {
       rmSync(root, { recursive: true, force: true });
