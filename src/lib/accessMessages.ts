@@ -14,5 +14,5 @@ export function filterLoadErrorsForAccessState(
 }
 
 function isPermissionOrAuthLoadError(error: string): boolean {
-  return /permissionscope|missing permission|authorization failed|does not have authorization|insufficient privileges|forbidden|token is missing|access token expiry utc time|token (has )?expired|claims challenge|additional sign-in|mfa challenge|interaction_required/i.test(error);
+  return /permissionscope|missing permission|authorization failed|does not have authorization|insufficient privileges|forbidden|token is missing|access token expiry utc time|token (has )?expired|claims challenge|additional sign-in|mfa challenge|interaction_required|\bhttp\s+40[13]\b|invalidauthenticationtoken|invalid_token/i.test(error);
 }

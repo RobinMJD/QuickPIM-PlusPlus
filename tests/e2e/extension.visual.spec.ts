@@ -11,10 +11,14 @@ test.beforeEach(async () => {
   context = await chromium.launchPersistentContext("", {
     channel: extensionChannel,
     headless: true,
+    offline: true,
     args: [`--disable-extensions-except=${extensionPath}`, `--load-extension=${extensionPath}`]
   });
   serviceWorker = context.serviceWorkers()[0] || await context.waitForEvent("serviceworker");
   extensionId = new URL(serviceWorker.url()).host;
+  await serviceWorker.evaluate(() => {
+    globalThis.fetch = async () => { throw new Error("Offline visual test"); };
+  });
 });
 
 test.afterEach(async () => {
@@ -92,7 +96,7 @@ test("popup stays within its fixed viewport and supports a keyboard selection fl
   expect(new Set(reviewActionBoxes.map((box) => box.top)).size).toBe(1);
   expect(new Set(reviewActionBoxes.map((box) => box.height)).size).toBe(1);
   await expect(page.locator(".activation-review-actions")).toHaveJSProperty("clientHeight", selectedFooterHeight);
-  await expect(justification).toHaveCSS("height", "70px");
+  expect(await justification.evaluate((field) => field.getBoundingClientRect().height)).toBeGreaterThanOrEqual(58);
   await activateButton.click();
   const validationError = page.locator(".dismissible-message").filter({ hasText: "Enter a justification" });
   await expect(validationError).toBeVisible();
@@ -111,8 +115,9 @@ test("popup stays within its fixed viewport and supports a keyboard selection fl
   await expect(row.locator('input[type="checkbox"]')).toBeChecked();
   await page.getByRole("button", { name: "Review activation" }).click();
   await expect(justification).toHaveValue("Draft retained while reviewing roles");
-  await expect(page.locator(".justification-picker-list")).toBeHidden();
-  await page.getByText("Saved reasons", { exact: true }).click();
+  await expect(page.locator(".justification-picker-list")).toBeVisible();
+  // Even with a sign-in notice and a long target, shortcuts must remain reachable.
+  await expect(page.locator(".justification-picker-option").nth(1)).toBeInViewport({ ratio: 1 });
   await expect(page.getByRole("tab", { name: "History" })).toHaveAttribute("aria-selected", "true");
   await expect(page.getByRole("tabpanel", { name: "Justification history" })).toContainText("Recent visual reason");
   await expect(page.getByRole("tabpanel", { name: "Justification history" })).not.toContainText("Saved visual reason");
@@ -170,6 +175,62 @@ test("popup stays within its fixed viewport and supports a keyboard selection fl
   expect(reviewGeometry.reviewScrollHeight).toBeGreaterThanOrEqual(reviewGeometry.reviewClientHeight);
   await assertNoHorizontalOverflow(page);
   await testInfo.attach("popup-selected", { body: await page.screenshot(), contentType: "image/png" });
+  await page.close();
+});
+
+test("review shows full-width reasons below the textarea and reuses history in one click", async ({}, testInfo) => {
+  await seedPopupRole(serviceWorker, { verified: true });
+  const page = await openExtensionPage("popup.html", { width: 520, height: 600 });
+  await page.locator(".role-row.selectable").first().getByRole("checkbox").check();
+  await page.getByRole("button", { name: "Review activation" }).click();
+
+  const field = page.locator(".justification-textarea");
+  const history = page.getByRole("tabpanel", { name: "Justification history" });
+  const recent = history.getByRole("button", { name: "Recent visual reason" });
+  const activate = page.getByRole("button", { name: "Activate 1 item" });
+  // Check visibility before Playwright has a chance to scroll the form when clicking.
+  await expect(field).toBeInViewport({ ratio: 1 });
+  await expect(recent).toBeInViewport({ ratio: 1 });
+  await expect(history.getByRole("button").nth(3)).toBeInViewport({ ratio: 1 });
+  await expect(activate).toBeInViewport({ ratio: 1 });
+  const review = page.locator(".activation-review-scroll");
+  expect(await review.evaluate(el => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(1);
+  expect(await history.evaluate(el => el.scrollHeight)).toBeGreaterThan(await history.evaluate(el => el.clientHeight));
+  const checkList = async () => {
+    const list = page.locator(".justification-picker-list");
+    const fieldBox = (await field.boundingBox())!;
+    const listBox = (await list.boundingBox())!;
+    expect(Math.abs(listBox.x - fieldBox.x)).toBeLessThanOrEqual(2);
+    expect(Math.abs(listBox.width - fieldBox.width)).toBeLessThanOrEqual(2);
+    expect(listBox.y).toBeGreaterThanOrEqual(fieldBox.y + fieldBox.height);
+    expect(await list.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
+  };
+  await checkList();
+  await testInfo.attach("popup-reasons", { body: await page.screenshot(), contentType: "image/png" });
+  await recent.click();
+  await expect(field).toHaveValue("Recent visual reason");
+  await expect(field).toBeFocused();
+  await expect(recent).toHaveAttribute("aria-current", "true");
+  await expect(history).toBeVisible();
+  const longReason = history.getByRole("button", { name: /^Investigate incident/ });
+  const reasonText = await longReason.innerText();
+  await longReason.click();
+  await expect(field).toHaveValue(reasonText);
+  await page.getByRole("tab", { name: "Saved" }).click();
+  const saved = page.getByRole("tabpanel", { name: "Saved justifications" }).getByRole("button", { name: "Saved visual reason" });
+  await expect(saved).toBeInViewport({ ratio: 1 });
+  await checkList();
+  await saved.click();
+  await expect(field).toHaveValue("Saved visual reason");
+  await expect(saved).toBeVisible();
+  await expect(activate).toBeEnabled();
+  const savedTab = page.getByRole("tab", { name: "Saved" });
+  await savedTab.press("ArrowLeft");
+  await expect(page.getByRole("tab", { name: "History" })).toBeFocused();
+  await expect(recent).toBeInViewport({ ratio: 1 });
+  await expect(field).toHaveValue("Saved visual reason");
+  expect(await review.evaluate(el => el.scrollTop)).toBe(0);
+  await assertNoHorizontalOverflow(page);
   await page.close();
 });
 
@@ -414,8 +475,9 @@ async function openExtensionPage(route: string, viewport: { width: number; heigh
   return page;
 }
 
-async function seedPopupRole(worker: Worker): Promise<void> {
-  await worker.evaluate(async () => {
+async function seedPopupRole(worker: Worker, { verified = false } = {}): Promise<void> {
+  await worker.evaluate(async (verified) => {
+    const scope = "RoleAssignmentSchedule.ReadWrite.Directory";
     const encode = (value: Record<string, unknown>) => btoa(JSON.stringify(value))
       .replace(/\+/g, "-")
       .replace(/\//g, "_")
@@ -425,7 +487,8 @@ async function seedPopupRole(worker: Worker): Promise<void> {
       exp: Math.floor(Date.now() / 1000) + 3600,
       tid: "tenant-visual",
       oid: "visual-principal",
-      preferred_username: "admin@contoso.onmicrosoft.com"
+      preferred_username: "admin@contoso.onmicrosoft.com",
+      ...(verified && { scp: scope })
     })}.signature`;
     const settingsKey = "quickPimSettings.v1";
     const stored = await chrome.storage.local.get(settingsKey);
@@ -445,7 +508,7 @@ async function seedPopupRole(worker: Worker): Promise<void> {
           "Investigate a service incident",
           "Verify tenant security settings",
           "Update an administrative policy",
-          "Perform a controlled support task"
+          `Investigate incident ${"0123456789".repeat(8)}`
         ],
         bundles: [{
           id: "bundle:visual",
@@ -474,7 +537,7 @@ async function seedPopupRole(worker: Worker): Promise<void> {
       scopeLabel: "Tenant",
       status: "eligible",
       activationPolicyState: "ready",
-      activationRequirements: { justification: true, ticket: false, approval: false, maxDurationHours: 4 }
+      activationRequirements: { justification: true, ticket: false, isApprovalRequired: verified, maxDurationHours: 4 }
     };
     const items = Array.from({ length: 14 }, (_, index) => ({
       ...baseItem,
@@ -483,8 +546,14 @@ async function seedPopupRole(worker: Worker): Promise<void> {
       sourceName: index === 0 ? baseItem.sourceName : `Visual regression role ${index + 1}`,
       displayName: index === 0 ? baseItem.displayName : `Visual regression role ${index + 1}`
     }));
-    const cacheKey = "graphDirectory:tenant-visual:visual-principal:";
-    const entry = { items, errors: [], fetchedAt: now, cacheKey };
+    // Keep the visual fixture on the current generation. A stale key would
+    // cause a real recheck to replace these synthetic roles during the test.
+    const cacheKey = `graphDirectory:tenant-visual:visual-principal:${verified ? scope : ""}:generation=${now}`;
+    const diagnostics = verified ? [] : [{
+      target: "directoryRole", operation: "eligible", checkedAt: new Date(now).toISOString(),
+      success: false, failureKind: "claimsChallenge", error: "Additional sign-in is required."
+    }];
+    const entry = { items, errors: [], fetchedAt: now, cacheKey, diagnostics };
     const empty = { items: [], errors: [], fetchedAt: now, cacheKey };
     await chrome.storage.local.set({
       "quickPimDataCache.v1": {
@@ -495,10 +564,10 @@ async function seedPopupRole(worker: Worker): Promise<void> {
     // Seed the cache before exposing the synthetic token to startup tasks.
     await chrome.storage.session.set({
       graphToken: token,
-      tokenTimestamp: Date.now(),
+      tokenTimestamp: now,
       tokenSource: "portal"
     });
-  });
+  }, verified);
 }
 
 async function seedPopupIdentity(worker: Worker): Promise<void> {

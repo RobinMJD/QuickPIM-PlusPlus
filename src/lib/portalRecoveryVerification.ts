@@ -51,6 +51,8 @@ function isVerifiedEntry(
     !entry
     || !cacheKey
     || entry.cacheKey !== cacheKey
+    // A shared read can finish after recovery begins even though it started earlier.
+    || (entry.refreshStartedAt !== undefined && entry.refreshStartedAt < journeyCreatedAt)
     || entry.fetchedAt < journeyCreatedAt
     || entry.errors.length > 0
   ) {

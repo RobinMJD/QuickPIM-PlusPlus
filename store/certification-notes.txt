@@ -4,8 +4,8 @@ Use the submitted Edge package in a test profile. For a live test, use an author
 
 1. Pin the extension. Without signing in, open Settings (gear) > Appearance. Switch themes and confirm Sources and bundles lists Entra Roles, PIM Groups and Azure Roles. Without tenant access the popup offers Load roles.
 2. In the same profile, sign in at https://entra.microsoft.com/ and confirm eligibility under PIM > My roles. Open QuickPIM++ > Load roles. Complete any sign-in, MFA or tenant prompt. For missing access use Settings > Access > Open missing portal pages, then Recheck now.
-3. Search for the role under All sources. Check its scope, select it and choose Review activation. Confirm the account and duration. Supply required ticket fields and a specific reason such as "Verify temporary access for the approved Edge certification test." Stop here to avoid a live request.
+3. In the All tab, search for the role. Check its scope, select it and choose Review activation. Confirm the account and duration. Supply required ticket fields and a specific reason such as "Verify temporary access for the approved Edge certification test." Stop here to avoid a live request.
 4. Only with authorization, click Activate 1 item. View requests shows progress. Closing the popup leaves the request running. Open Settings > Activity to follow the request. Awaiting approval is expected when policy requires it. Use the row refresh icon to check just this item. Scheduled access shows its start time. Confirm active access in Microsoft PIM.
 5. For a confirmed PIM activation, select Active and the assignment. Choose Review deactivation > Disable 1 item. If Microsoft requires five minutes, wait or use the offered retry.
 
-This update combines sources in one list with distinct role, group and cloud icons. PIM Groups and Azure Roles require separate eligibility. Microsoft approval and sign-in policies still apply.
+In v2.20.1, review several roles to check the compact list. With prior requests, select a reason under History to reuse it. If one source needs sign-in, other verified sources stay available.

@@ -4,12 +4,14 @@ import {
   buildNameLookupDiagnostic,
   buildTargetCacheKey,
   buildTokenCacheKey,
+  classifyAccessFailure,
   getAccessSetupTargets,
   getPortalUrlsForTargets,
   isTargetCacheKeyForCurrentIdentity
 } from "../src/lib/access";
 import { ENTRA_PORTAL_URLS } from "../src/lib/popupModel";
-import type { QuickPimDataCache, TokenStatus } from "../src/lib/types";
+import { needsPortalSignInCheck } from "../src/lib/portalTokenRefresh";
+import type { AccessDiagnostic, QuickPimDataCache, TokenStatus } from "../src/lib/types";
 
 const missingTokens: TokenStatus = {
   graph: { hasToken: false },
@@ -51,6 +53,97 @@ const freshTokensWithPimGroupReadOnlyScope: TokenStatus = {
     tokenAge: 1
   }
 };
+
+describe("access recovery after a failed Microsoft read", () => {
+  const eligible: AccessDiagnostic = {
+    target: "pimGroup", operation: "eligible", endpointLabel: "Group eligibility",
+    success: true, checkedAt: "2026-05-18T12:01:00.000Z"
+  };
+  const active: AccessDiagnostic = {
+    target: "pimGroup", operation: "active", endpointLabel: "Active group assignments",
+    success: true, checkedAt: "2026-05-18T12:02:00.000Z"
+  };
+
+  function capability(eligibleChecks: AccessDiagnostic[], activeChecks: AccessDiagnostic[]) {
+    const entry = {
+      cacheKey: buildTargetCacheKey(freshTokensWithoutVisibleScopes, "pimGroup"),
+      fetchedAt: Date.parse(active.checkedAt),
+      items: [],
+      errors: []
+    };
+    return buildAccessCapabilityItems(freshTokensWithoutVisibleScopes, {
+      eligibleByTarget: { pimGroup: { ...entry, diagnostics: eligibleChecks } },
+      activeByTarget: { pimGroup: { ...entry, diagnostics: activeChecks } }
+    }, ["pimGroup"])[0];
+  }
+
+  test.each<[string, string, boolean]>([
+    ["HTTP 401 · Access denied.", "rejectedToken", true],
+    ["InvalidAuthenticationToken", "rejectedToken", true],
+    ["invalid_token", "rejectedToken", true],
+    ["Graph token is missing.", "missingToken", true],
+    ["HTTP 401 · Access token has expired.", "expiredToken", true],
+    ["HTTP 401 · interaction_required", "claimsChallenge", true],
+    ["Additional sign-in is required by a claims challenge.", "claimsChallenge", true],
+    ["HTTP 403 · Access denied.", "forbidden", false],
+    ["HTTP 403 · Missing permission scope.", "missingCapability", true]
+  ])("chooses recovery for a failed active check despite successful eligibility (%s)", (error, failureKind, needsSignIn) => {
+    expect(classifyAccessFailure(error)).toBe(failureKind);
+    const result = capability([eligible], [{ ...active, success: false, error }]);
+    expect(result).toMatchObject({
+      status: "limited", failureKind, lastError: error, lastFailureOperation: "active", lastSuccessOperation: "eligible"
+    });
+    expect(needsPortalSignInCheck(result, freshTokensWithoutVisibleScopes)).toBe(needsSignIn);
+  });
+
+  test("a successful active check and a later lookup warning cannot hide a rejected eligibility token", () => {
+    const rejected: AccessDiagnostic = {
+      ...eligible, success: false, failureKind: "unknown", error: "HTTP 401 · Access denied."
+    };
+    const result = capability([rejected], [active, {
+      target: "pimGroup", operation: "nameLookup", success: false, checkedAt: "2026-05-18T12:03:00.000Z",
+      failureKind: "unknown", error: "A group name could not be resolved."
+    }]);
+
+    expect(result).toMatchObject({
+      status: "limited",
+      failureKind: "rejectedToken",
+      lastFailureOperation: "eligible",
+      lastFailureEndpoint: eligible.endpointLabel,
+      lastFailureAt: eligible.checkedAt,
+      lastError: rejected.error,
+      lastSuccessOperation: "active",
+      recommendedAction: expect.stringContaining("fresh token")
+    });
+  });
+
+  test("uses the latest blocked read even when only the failure kind is available", () => {
+    const result = capability(
+      [{ ...eligible, success: false, error: "HTTP 403 · Access denied." }],
+      [{ ...active, success: false, failureKind: "rejectedToken" }]
+    );
+    expect(result).toMatchObject({ status: "limited", failureKind: "rejectedToken", lastFailureOperation: "active" });
+    expect(result.lastError).toBeUndefined();
+  });
+
+  test("a successful recheck of the same endpoint clears the rejection", () => {
+    const recovered = { ...active, checkedAt: "2026-05-18T12:03:00.000Z" };
+    const result = capability([eligible], [{ ...active, success: false, error: "HTTP 401 · Access denied." }, recovered]);
+    expect(result.status).toBe("ready");
+    expect(result.failureKind).toBeUndefined();
+    expect(result.lastError).toBeUndefined();
+    expect(result.recommendedAction).toBeUndefined();
+    expect(needsPortalSignInCheck(result, freshTokensWithoutVisibleScopes)).toBe(false);
+  });
+
+  test.each(["Failed to fetch", "Request timed out after 401 ms", "Request timed out after 403 ms", "Network error HTTP 4010"])(
+    "does not infer token rejection from a transport failure (%s)", (error) => {
+      const result = capability([eligible], [{ ...active, success: false, error }]);
+      expect(result).toMatchObject({ status: "ready", failureKind: "network", lastError: error });
+      expect(needsPortalSignInCheck(result, freshTokensWithoutVisibleScopes)).toBe(false);
+    }
+  );
+});
 
 describe("portal-driven access setup", () => {
   test("reports unresolved role and scope display names without blocking loaded data", () => {

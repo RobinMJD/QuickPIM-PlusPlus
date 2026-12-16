@@ -544,7 +544,7 @@ function snapshotActivationItem(item: ActivationItem): ActivationItem {
   const fields = ["id", "type", "tenantId", "sourceName", "displayName", "principalId", "scopeLabel", "status", "activeFrom", "activeUntil", "activeAssignmentType", "roleDefinitionId", "directoryScopeId", "groupId", "accessId", "scope", "assignmentScheduleId", "assignmentScheduleInstanceId", "activationPolicyState", "subscriptionId", "subscriptionName", "roleEligibilityScheduleId"];
   const safe = Object.fromEntries(Object.entries(item).filter(([key, value]) => fields.includes(key) && typeof value === "string").map(([key, value]) => [key, typeof value === "string" ? value.slice(0, 2048) : value]));
   if (item.activationRequirements) safe.activationRequirements = Object.fromEntries(Object.entries(item.activationRequirements)
-    .filter(([key, value]) => ["justification", "ticket", "approval"].includes(key) ? typeof value === "boolean" : key === "maxDurationHours" && typeof value === "number" && Number.isFinite(value)));
+    .filter(([key, value]) => ["justification", "ticket", "isApprovalRequired"].includes(key) ? typeof value === "boolean" : key === "maxDurationHours" && typeof value === "number" && Number.isFinite(value)));
   return safe as unknown as ActivationItem;
 }
 

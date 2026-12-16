@@ -61,6 +61,7 @@ const pendingRole: ActivationItem = {
   id: "directoryRole:pending:/",
   roleDefinitionId: "pending",
   displayName: "Pending Admin",
+  pendingApprovalRequestId: "approval-1",
   status: "pendingApproval"
 };
 
@@ -88,6 +89,14 @@ describe("popup action helpers", () => {
       selectable: false,
       reason: "This request is pending approval."
     });
+  });
+
+  test("keeps a submitted request non-selectable without claiming it needs approval", () => {
+    const submitted = { ...pendingRole, pendingApprovalRequestId: undefined };
+    expect(formatActivationItemStatusLabel(submitted)).toBe("Request pending");
+    expect(getActivationStatusTitle(submitted)).toBe("Activation request is pending.");
+    expect(getRowActionState(submitted)).toEqual({ selectable: false, reason: "This request is pending." });
+    expect(formatActivationItemStatusLabel(pendingRole)).toBe("Awaiting approval");
   });
 
   test("labels PIM activations and assigned active access differently", () => {
@@ -261,13 +270,32 @@ describe("popup action helpers", () => {
     expect(getRemainingActivationTimeUpdateDelay("2026-05-18T11:59:00.000Z", now)).toBeUndefined();
   });
 
-  test("summarizes policy details for compact row details", () => {
+  test("summarizes approval only when the policy explicitly answers it", () => {
     expect(getRowPolicySummary(eligibleRole)).toEqual([
       "Max duration: 4 hours",
       "Reason required",
-      "Ticket not required",
-      "Approval not required"
+      "Ticket not required"
     ]);
+    expect(getRowPolicySummary({ ...eligibleRole, activationRequirements: { isApprovalRequired: false } }))
+      .toContain("Approval not required");
+    const confirmed: ActivationItem = { ...eligibleRole, activationRequirements: { isApprovalRequired: true } };
+    const pending: ActivationItem = { ...confirmed, activationPolicyState: "pending" };
+    expect(getRowPolicySummary(confirmed)).toContain("Approval required");
+    expect(getRowPolicySummary(pending)).not.toContain("Approval required");
+    const bundle = { id: "reader", name: "Reader", itemIds: [eligibleRole.id] };
+    expect(getBundlePreflight(bundle, [confirmed], "Check access").needsApproval).toBe(true);
+    expect(getBundlePreflight(bundle, [pending], "Check access").needsApproval).toBe(false);
+    expect(getBundlePreflight(bundle, [eligibleRole], "Check access").needsApproval).toBe(false);
+  });
+
+  test("an old active overlay cannot restore an approval requirement after a policy update", () => {
+    const overlay: ActivationItem = { ...eligibleRole, status: "active", activationRequirements: { isApprovalRequired: true } };
+    for (const isApprovalRequired of [false, undefined]) {
+      const current = { ...eligibleRole, activationRequirements: { isApprovalRequired } };
+      const [merged] = mergeEligibleWithActive([current], [overlay]);
+      expect(merged.status).toBe("active");
+      expect(merged.activationRequirements?.isApprovalRequired).toBe(isApprovalRequired);
+    }
   });
 
   test("applies quick filters after row data is assembled", () => {

@@ -1,13 +1,17 @@
 import { extensionChannel } from "./extensionChannel";
 import { chromium, expect, test, type BrowserContext, type Page, type Worker } from "@playwright/test";
 import path from "node:path";
+import { buildTargetCacheKey } from "../../src/lib/access";
 import { createTrackedPimRequest } from "../../src/lib/requestTracking";
+import { makeTokenStatus } from "../../src/lib/token";
 import type { ActivationItem, QuickPimDataCache } from "../../src/lib/types";
 
 type Controls = {
   calls: string[];
   writes: number;
   denyRequests?: boolean;
+  unauthorizedRequests?: boolean;
+  rejectOnce?: boolean;
   holdRequests?: boolean;
   holdPolicies?: boolean;
   cancelRow?: boolean;
@@ -19,6 +23,21 @@ const tenant = "11111111-1111-4111-8111-111111111111";
 const principal = "22222222-2222-4222-8222-222222222222";
 let context: BrowserContext, worker: Worker, popupUrl: string;
 
+function groupToken(lifetimeSeconds: number) {
+  const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  return [encode({ alg: "none" }), encode({
+    aud: "https://graph.microsoft.com", tid: tenant, oid: principal, preferred_username: "tester@example.invalid",
+    exp: Math.floor(Date.now() / 1000) + lifetimeSeconds, scp: "PrivilegedAccess.ReadWrite.AzureADGroup"
+  }), "signature"].join(".");
+}
+
+function azureToken(now: number) {
+  const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  return [encode({ alg: "none" }), encode({
+    aud: "https://management.azure.com/", tid: tenant, oid: principal, exp: Math.floor(now / 1000) + 3600
+  }), "signature"].join(".");
+}
+
 test.beforeEach(async () => {
   const dist = path.resolve("dist");
   // Chromium creates a disposable profile for the empty path. No account or real network access.
@@ -29,11 +48,7 @@ test.beforeEach(async () => {
   worker = context.serviceWorkers()[0] || await context.waitForEvent("serviceworker");
   await expect.poll(() => worker.evaluate(() => chrome.runtime.onMessage.hasListeners())).toBe(true);
   popupUrl = new URL("/popup.html", worker.url()).href;
-  const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
-  const token = [encode({ alg: "none" }), encode({
-    aud: "https://graph.microsoft.com", tid: tenant, oid: principal, preferred_username: "tester@example.invalid",
-    exp: Math.floor(Date.now() / 1000) + 3600, scp: "PrivilegedAccess.ReadWrite.AzureADGroup"
-  }), "signature"].join(".");
+  const token = groupToken(3600);
   await worker.evaluate(async ({ token, principal }) => {
     const probe: Controls = { calls: [], writes: 0 };
     (globalThis as OfflineWorker).sourceProbe = probe;
@@ -95,6 +110,10 @@ test.beforeEach(async () => {
         if (url.pathname.includes("/assignmentScheduleRequests/")) {
           called("requests");
           while (probe.holdRequests) await new Promise((resolve) => setTimeout(resolve, 10));
+          if (probe.unauthorizedRequests || probe.rejectOnce) {
+            probe.rejectOnce = false;
+            return json({ error: { message: "The request could not be completed." } }, 401);
+          }
           if (probe.denyRequests) return json({ error: { message: "Insufficient privileges to complete the operation." } }, 403);
           if (probe.longBackoff) return json({ error: { message: "Throttled" } }, 429, { "Retry-After": "30" });
           // A historical request must not trigger lookups for its former group.
@@ -161,6 +180,58 @@ async function checkRow(page: Page, item: ActivationItem) {
   }), item);
 }
 
+async function enableHealthyAzure() {
+  const now = Date.now();
+  const token = azureToken(now);
+  const cacheKey = buildTargetCacheKey({ graph: { hasToken: false }, azureManagement: makeTokenStatus(token, now) }, "azureRole");
+  const scope = "/subscriptions/sub-a/resourceGroups/work";
+  const item: ActivationItem = {
+    id: `azureRole:contributor:${scope}`, type: "azureRole", tenantId: tenant, principalId: principal,
+    roleDefinitionId: `${scope}/providers/Microsoft.Authorization/roleDefinitions/contributor`,
+    displayName: "Contributor", sourceName: "Contributor", status: "eligible", scope, scopeLabel: "Work",
+    activationPolicyState: "ready", activationRequirements: { maxDurationHours: 4 }
+  };
+  await worker.evaluate(async ({ token, now, cacheKey, item }) => {
+    const stored = await chrome.storage.local.get(["quickPimDataCache.v1", "quickPimSettings.v1"]);
+    const data = stored["quickPimDataCache.v1"];
+    stored["quickPimSettings.v1"].preferences.enabledFeatures = ["pimGroup", "azureRole"];
+    data.eligibleByTarget.azureRole = { cacheKey, fetchedAt: now, items: [item], errors: [] };
+    data.activeByTarget.azureRole = { cacheKey, fetchedAt: now, items: [], errors: [] };
+    await chrome.storage.session.set({ azureManagementToken: token, azureManagementTokenTimestamp: now, azureManagementTokenSource: "portal" });
+    await chrome.storage.local.set(stored);
+  }, { token, now, cacheKey, item });
+}
+
+async function observeRetry(page: Page, renewal?: { graphToken: string; tokenTimestamp: number }) {
+  return page.evaluateHandle((renewal) => {
+    const calls = { scans: 0, opened: [] as string[][], reads: [] as string[][] };
+    const send = chrome.runtime.sendMessage.bind(chrome.runtime);
+    // Keep all source reads real. Simulate a portal capture or prompt without opening a tab.
+    chrome.runtime.sendMessage = (async (message: { action: string; targets?: string[] }) => {
+      if (message.action === "getActivationSnapshot") calls.reads.push(message.targets || []);
+      if (message.action === "refreshPortalTokens") {
+        calls.scans++;
+        if (renewal) {
+          await chrome.storage.session.set(renewal);
+          const status = await send({ action: "getTokenStatus" });
+          return { success: status.success, data: { tabsFound: 1, tabsScanned: 1, captured: ["graph"], tokenStatus: status.data } };
+        }
+      }
+      if (message.action === "openPortalRecoveryTabs") {
+        calls.opened.push(message.targets || []);
+        return { success: true, data: { requestedCount: 1, openedCount: 1, reusedCount: 0, managedCount: 1, grouped: false } };
+      }
+      if (message.action === "getPortalRecoveryStatus" && calls.opened.length) {
+        return { success: true, data: {
+          state: "interactionRequired", managedTargets: calls.opened[0], interactionTargets: calls.opened[0], grouped: false
+        } };
+      }
+      return send(message);
+    }) as typeof chrome.runtime.sendMessage;
+    return calls;
+  }, renewal);
+}
+
 test("single-page group refresh reads only the expired bucket and one scheduled row", async () => {
   const { page, scheduled, fetchedAt } = await coldStart();
   const cold = await probe();
@@ -187,10 +258,111 @@ test("single-page group refresh reads only the expired bucket and one scheduled 
   expect((await probe()).calls).toEqual(["row"]);
 });
 
+test("a first 401 on a healthy-looking session silently recovers once from an open portal", async () => {
+  const { page } = await coldStart();
+  const tokenTimestamp = Date.now();
+  const attempts = await observeRetry(page, { graphToken: groupToken(7200), tokenTimestamp });
+  await probe({ calls: [], rejectOnce: true });
+  await page.locator(".refresh-button").click();
+  await expect.poll(async () => (await cache())?.activeByTarget?.pimGroup?.cacheKey)
+    .toContain(`generation=${tokenTimestamp}`);
+  await expect(page.getByRole("checkbox", { name: /^Select Support group-2,/ })).toBeEnabled();
+  await expect(page.locator(".verification-error")).toHaveCount(0);
+  expect(await attempts.jsonValue()).toEqual({ scans: 1, opened: [], reads: [["pimGroup"], ["pimGroup"]] });
+  expect((await probe()).calls.filter((name) => name === "requests")).toHaveLength(2);
+});
+
+test("401 with unexpired Graph access and no open portal starts managed sign-in only for PIM Groups on retry", async () => {
+  const { page } = await coldStart();
+  await page.close();
+  await expireStatus();
+  await enableHealthyAzure();
+  await probe({ unauthorizedRequests: true });
+  const denied = await popup();
+  const retry = denied.getByRole("button", { name: "Retry PIM Groups" });
+  await expect(retry).toBeVisible();
+  await expect(denied.locator(".role-row").filter({ hasText: "Support group-" }).locator("input:enabled")).toHaveCount(0);
+  await expect(denied.getByRole("checkbox", { name: /^Select Contributor,/ })).toBeEnabled();
+  expect((await probe()).calls.sort()).toEqual(["instances", "requests"]);
+  const scan = await denied.evaluate(() => chrome.runtime.sendMessage({ action: "refreshPortalTokens" }));
+  expect(scan.data).toMatchObject({
+    tabsFound: 0, captured: [], tokenStatus: { graph: { hasToken: true, isExpired: false } }
+  });
+  const attempts = await observeRetry(denied);
+  await retry.click();
+  await expect(denied.getByRole("button", { name: "Continue Microsoft sign-in", exact: true })).toBeEnabled();
+  await expect(denied.getByRole("checkbox", { name: /^Select Contributor,/ })).toBeEnabled();
+  expect(await attempts.jsonValue()).toEqual({ scans: 1, opened: [["pimGroup"]], reads: [] });
+  expect((await probe()).calls.sort()).toEqual(["instances", "requests"]);
+});
+
+test("401 retry reuses an existing portal tab and rechecks only PIM Groups once after Graph renewal", async () => {
+  const { page } = await coldStart();
+  await page.close();
+  await expireStatus();
+  await enableHealthyAzure();
+  await probe({ unauthorizedRequests: true });
+  const denied = await popup();
+  const retry = denied.getByRole("button", { name: "Retry PIM Groups" });
+  await expect(retry).toBeVisible();
+  const before = await cache();
+  expect((await probe()).calls.sort()).toEqual(["instances", "requests"]);
+  const tokenTimestamp = Date.now();
+  const attempts = await observeRetry(denied, { graphToken: groupToken(7200), tokenTimestamp });
+  await probe({ unauthorizedRequests: false });
+  await retry.click();
+  await expectGroupRecovery(denied, tokenTimestamp);
+  await expect(denied.getByRole("checkbox", { name: /^Select Contributor,/ })).toBeEnabled();
+  expect(await attempts.jsonValue()).toEqual({ scans: 1, opened: [], reads: [["pimGroup"]] });
+  const after = await cache();
+  expect(after?.eligibleByTarget?.azureRole).toEqual(before?.eligibleByTarget?.azureRole);
+  expect(after?.activeByTarget?.azureRole).toEqual(before?.activeByTarget?.azureRole);
+  expect((await probe()).calls.filter((name) => name !== "policy" && name !== "batch").sort())
+    .toEqual(["eligible", "instances", "instances", "requests", "requests"]);
+});
+
+test("independent Azure reads start while the PIM portal is recovering and stay usable during sign-in", async () => {
+  const { page } = await coldStart();
+  await page.close();
+  await expireStatus();
+  await enableHealthyAzure();
+  await probe({ unauthorizedRequests: true });
+  const denied = await popup();
+  await expect(denied.getByRole("button", { name: "Retry PIM Groups" })).toBeVisible();
+  const attempts = await observeRetry(denied);
+  const order = await denied.evaluateHandle(() => {
+    const events: string[] = [];
+    const send = chrome.runtime.sendMessage.bind(chrome.runtime);
+    chrome.runtime.sendMessage = (async (message: { action: string; targets?: string[] }) => {
+      if (message.action === "refreshPortalTokens") events.push("scan");
+      if (message.action === "openPortalRecoveryTabs") events.push("sign-in");
+      if (message.action === "getActivationSnapshot" && message.targets?.join() === "azureRole") {
+        events.push("azure");
+        const cache = (await chrome.storage.local.get("quickPimDataCache.v1"))["quickPimDataCache.v1"];
+        return { success: true, data: {
+          eligible: { ...cache.eligibleByTarget.azureRole, diagnostics: [] },
+          active: { ...cache.activeByTarget.azureRole, diagnostics: [] },
+          tokenStatus: (await send({ action: "getTokenStatus" })).data
+        } };
+      }
+      return send(message);
+    }) as typeof chrome.runtime.sendMessage;
+    return events;
+  });
+  await denied.locator(".refresh-button").click();
+  await expect(denied.getByRole("button", { name: "Continue Microsoft sign-in", exact: true })).toBeEnabled();
+  expect(await order.jsonValue()).toEqual(["azure", "scan", "sign-in"]);
+  expect(await attempts.jsonValue()).toEqual({ scans: 1, opened: [["pimGroup"]], reads: [] });
+  await expect(denied.getByRole("checkbox", { name: /^Select Contributor,/ })).toBeEnabled();
+  await expect(denied.locator(".role-row").filter({ hasText: "Support group-" }).locator("input:enabled")).toHaveCount(0);
+  expect((await probe()).calls.sort()).toEqual(["instances", "requests"]);
+});
+
 test("403 preserves the last scheduled row, disables access and exposes a targeted retry", async () => {
   const { page } = await coldStart();
   await page.close();
   await expireStatus();
+  await enableHealthyAzure();
   await probe({ denyRequests: true });
   const denied = await popup();
   const retry = denied.getByRole("button", { name: "Retry PIM Groups" });
@@ -202,12 +374,16 @@ test("403 preserves the last scheduled row, disables access and exposes a target
   expect(partial?.items.some((item) => item.status === "scheduled")).toBe(true);
   await expect(denied.locator(".refresh-success-indicator")).toHaveCount(0);
   await expect(denied.locator(".role-row").filter({ hasText: "Support group-2" })).toContainText("Status unavailable");
-  await expect(denied.locator(".role-row input[type=checkbox]:enabled")).toHaveCount(0);
+  await expect(denied.locator(".role-row").filter({ hasText: "Support group-" }).locator("input:enabled")).toHaveCount(0);
+  await expect(denied.getByRole("checkbox", { name: /^Select Contributor,/ })).toBeEnabled();
   await probe({ denyRequests: false, calls: [] });
+  const attempts = await observeRetry(denied);
   await retry.click();
   await expect(retry).toHaveCount(0);
   await expect.poll(async () => (await cache())?.activeByTarget?.pimGroup?.errors).toEqual([]);
-  expect((await probe()).calls).toContain("eligible");
+  expect(await attempts.jsonValue()).toEqual({ scans: 0, opened: [], reads: [["pimGroup"]] });
+  expect((await probe()).calls.filter((name) => name !== "policy" && name !== "batch").sort())
+    .toEqual(["eligible", "instances", "requests"]);
 });
 
 test("a popup can close mid-refresh, rejoin one read and keep a newer cancellation", async () => {
@@ -292,6 +468,57 @@ test("closing before the cold list returns still commits policy details in the w
   expect((await probe()).calls).toEqual([]);
 });
 
+async function renewGroupToken() {
+  return worker.evaluate(async (graphToken) => {
+    const tokenTimestamp = Date.now();
+    await chrome.storage.session.set({ graphToken, tokenTimestamp });
+    return tokenTimestamp;
+  }, groupToken(7200));
+}
+
+async function expectGroupRecovery(page: Page, generation: number) {
+  await expect.poll(async () => (await cache())?.activeByTarget?.pimGroup?.cacheKey)
+    .toContain(`generation=${generation}`);
+  await expect.poll(async () => (await cache())?.eligibleByTarget?.pimGroup?.items.filter((item) =>
+    item.activationPolicyState === "ready").length).toBe(7);
+  const current = await cache();
+  expect(current?.eligibleByTarget?.pimGroup?.cacheKey).toBe(current?.activeByTarget?.pimGroup?.cacheKey);
+  expect(current?.activeByTarget?.pimGroup?.errors).toEqual([]);
+  await expect(page.getByRole("checkbox", { name: /^Select Support group-2,/ })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "Retry PIM Groups" })).toHaveCount(0);
+  await expect(page.locator("body")).not.toContainText("Access changed during refresh");
+  const { calls } = await probe();
+  expect(calls.filter((call) => call === "eligible")).toHaveLength(1);
+  expect(calls.filter((call) => call === "requests")).toHaveLength(2);
+}
+
+test("same-account Graph renewal during a delayed read rechecks the source without manual refresh", async () => {
+  const { page } = await coldStart();
+  await page.close();
+  await expireStatus();
+  await probe({ holdRequests: true });
+  const warm = await popup();
+  await expect.poll(async () => (await probe()).calls).toContain("requests");
+  const generation = await renewGroupToken();
+  await probe({ holdRequests: false });
+  await expectGroupRecovery(warm, generation);
+  // Only the replacement snapshot and its policies should commit, never the superseded read.
+  await expect.poll(async () => (await probe()).writes).toBe(2);
+});
+
+test("same-account Graph renewal after a failed read clears the warning without reopening the popup", async () => {
+  const { page } = await coldStart();
+  await page.close();
+  await expireStatus();
+  await probe({ denyRequests: true });
+  const warm = await popup();
+  await expect(warm.getByRole("button", { name: "Retry PIM Groups" })).toBeVisible();
+  await expect(warm.locator(".role-row input[type=checkbox]:enabled")).toHaveCount(0);
+  await probe({ denyRequests: false });
+  const generation = await renewGroupToken();
+  await expectGroupRecovery(warm, generation);
+});
+
 test("a permission change during a delayed read starts a new refresh and rejects the old result", async () => {
   const { page } = await coldStart();
   await expireStatus();
@@ -346,10 +573,7 @@ test("two Azure requests at one known resource group share one scoped assignment
     action: "activate", tenantId: tenant, requestId: `approval-${role}`,
     payload: { status: "PendingApproval" }, requestedAt: new Date(now - 60_000).toISOString(), now
   })!);
-  const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
-  const token = [encode({ alg: "none" }), encode({
-    aud: "https://management.azure.com/", tid: tenant, oid: principal, exp: Math.floor(now / 1000) + 3600
-  }), "signature"].join(".");
+  const token = azureToken(now);
   await worker.evaluate(async ({ requests, token, now }) => {
     await chrome.storage.session.set({ azureManagementToken: token, azureManagementTokenTimestamp: now, azureManagementTokenSource: "portal" });
     await chrome.storage.local.set({ "quickPimRequests.v1": { version: 1, requests } });

@@ -206,7 +206,7 @@ export function RoleList({
               </p>
               <div className="role-meta">
                 <span className={`badge ${item.type}`}><AccessIcon type={item.type} />{typeLabel(item.type)}</span>
-                <span aria-hidden="true">·</span><span className="scope-label">{scope}</span>
+                <span className="scope-label">{scope}</span>
                 {lastEnabledDate ? <span>last enabled {lastEnabledDate}</span> : null}
               </div>
               {policySummary.length ? (

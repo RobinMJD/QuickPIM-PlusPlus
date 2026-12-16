@@ -17,10 +17,12 @@ import {
   sortItems
 } from "../src/lib/settings";
 import {
+  applyActivationRequirements,
   buildActivationValidationRequest,
   buildDeactivationRequest,
   buildActivationRequest,
   buildRolePolicyRequirementMap,
+  buildPimGroupPolicyRequirementMap,
   extractActivationRequirementsFromPolicyRules,
   durationHoursToIso,
   getActiveUntilFromScheduleInfo,
@@ -282,9 +284,68 @@ describe("PIM item normalization", () => {
         }
       ])
     ).toEqual({
-      approval: true,
+      isApprovalRequired: true,
       justification: true
     });
+  });
+
+  test("disabled approval stays disabled even with stages, a mode and mandatory justification", () => {
+    expect(extractActivationRequirementsFromPolicyRules([{
+      id: "Approval_EndUser_Assignment",
+      setting: {
+        isApprovalRequired: false, approvalMode: "SingleStage", approvalStages: [{}],
+        isRequestorJustificationRequired: true
+      }
+    }])).toEqual({ isApprovalRequired: false, justification: true });
+  });
+
+  test("omits approval when the activation flag is missing, malformed, contradictory or for another action", () => {
+    const approval = { id: "Approval_EndUser_Assignment", setting: { isApprovalRequired: true } };
+    for (const rules of [
+      [{ id: approval.id, setting: { approvalMode: "SingleStage", approvalStages: [{}] } }],
+      [{ id: approval.id, setting: { isApprovalRequired: "true" as unknown as boolean } }],
+      [{ ...approval, target: { caller: "Admin", level: "Assignment" } }],
+      [{ ...approval, target: { caller: "EndUser", level: "Eligibility" } }],
+      [{ ...approval, ruleType: "RoleManagementPolicyEnablementRule" }],
+      [{ ...approval, id: "Approval_Admin_Assignment", target: { caller: "EndUser", level: "Assignment" } }],
+      [approval, { ...approval, setting: { isApprovalRequired: false } }]
+    ]) {
+      expect(extractActivationRequirementsFromPolicyRules(rules).isApprovalRequired).toBeUndefined();
+    }
+  });
+
+  test("does not let configured rules mask conflicting effective approval rules", () => {
+    const rule = (isApprovalRequired: boolean) => ({ id: "Approval_EndUser_Assignment", setting: { isApprovalRequired } });
+    const byRole = buildRolePolicyRequirementMap([
+      { roleDefinitionId: "reader", policy: { rules: [rule(true)], effectiveRules: [rule(false)] } },
+      { roleDefinitionId: "admin", policy: { rules: [], effectiveRules: [rule(true)] } }
+    ]);
+    expect(byRole.reader.isApprovalRequired).toBeUndefined();
+    expect(byRole.admin.isApprovalRequired).toBe(true);
+  });
+
+  test("a policy refresh can revoke an earlier approval flag without removing other requirements", () => {
+    const role = normalizeDirectoryRole({ roleDefinitionId: "reader" });
+    const previous = applyActivationRequirements(role, { isApprovalRequired: true, ticket: true });
+    const latest = applyActivationRequirements(previous, { maxDurationHours: 2 });
+    expect(latest.activationRequirements?.isApprovalRequired).toBeUndefined();
+    expect(latest.activationRequirements).toMatchObject({ ticket: true, maxDurationHours: 2 });
+  });
+
+  test("resolves approval separately by role and group access and omits ambiguous policies", () => {
+    const policy = (roleDefinitionId: string, isApprovalRequired: boolean) => ({
+      roleDefinitionId,
+      policy: { rules: [{ id: "Approval_EndUser_Assignment", setting: { isApprovalRequired } }] }
+    });
+    const member = policy("member", true);
+    const owner = policy("owner", false);
+    const byAccess = buildPimGroupPolicyRequirementMap([member, owner]);
+    expect(byAccess.member.isApprovalRequired).toBe(true);
+    expect(byAccess.owner.isApprovalRequired).toBe(false);
+    expect(buildPimGroupPolicyRequirementMap([policy("unknown", true)]).default.isApprovalRequired).toBeUndefined();
+    const byRole = buildRolePolicyRequirementMap([policy("reader", false), policy("reader", true), policy("admin", true)]);
+    expect(byRole.reader.isApprovalRequired).toBeUndefined();
+    expect(byRole.admin.isApprovalRequired).toBe(true);
   });
 });
 

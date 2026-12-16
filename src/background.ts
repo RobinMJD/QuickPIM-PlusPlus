@@ -3,6 +3,7 @@ import {
   buildActivationValidationRequest,
   buildDeactivationRequest,
   buildRolePolicyRequirementMap,
+  buildPimGroupPolicyRequirementMap,
   buildActivationRequest,
   getActiveUntilFromScheduleInfo,
   getAssignmentStatus,
@@ -120,9 +121,6 @@ import {
 import { getApiVerifiedPortalRecoveryTargets } from "./lib/portalRecoveryVerification";
 import {
   getRequiredGraphActivationScopes,
-  getGraphTokenAuthStrengthScore,
-  getGraphTokenOverallScore,
-  getGraphTokenTargetScore,
   getGraphTokenTargets,
   hasGraphActivationScope,
   type GraphTokenTarget
@@ -142,7 +140,12 @@ import {
 import { clearSubmittedPopupDraft } from "./lib/popupDraft";
 import { assertFreshToken, decodeToken, makeTokenStatus } from "./lib/token";
 import { shouldAllowCapturedTokenIdentityChange } from "./lib/tokenCapture";
-import { selectBestStoredGraphTokenForTarget, selectPortalTokenCandidates } from "./lib/tokenCandidates";
+import {
+  MICROSOFT_API_WRITE_TOKEN_MIN_VALIDITY_MS,
+  compareGraphTokenClaims,
+  selectBestStoredGraphTokenForTarget,
+  selectPortalTokenCandidates
+} from "./lib/tokenCandidates";
 import {
   beginRequestOperation,
   completeRequestOperation,
@@ -322,7 +325,6 @@ interface GraphBatchResponse<T> {
 const REQUEST_HEADER_OPTIONS = ["requestHeaders", "extraHeaders"];
 const MICROSOFT_API_READ_TIMEOUT_MS = 12_000;
 const MICROSOFT_API_WRITE_TIMEOUT_MS = 45_000;
-const MICROSOFT_API_WRITE_TOKEN_MIN_VALIDITY_MS = 5 * 60_000;
 const REQUEST_PORTAL_RECOVERY_WAIT_TIMEOUT_MS = 90_000;
 const REQUEST_PORTAL_RECOVERY_POLL_INTERVAL_MS = 750;
 const TARGET_SNAPSHOT_TIMEOUT_MS = 22_000;
@@ -1329,7 +1331,7 @@ async function showTrackedRequestNotification(
 ): Promise<NotificationDeliveryResult> {
   const isExtension = Boolean(request.continuationOfRequestId);
   const action = isExtension ? "extension" : request.action === "activate" ? "activation" : "deactivation";
-  const approvalScheduled = status === "scheduled" && request.activationRequirements?.approval === true;
+  const approvalScheduled = status === "scheduled" && request.activationRequirements?.isApprovalRequired === true;
   const message = approvalScheduled
     ? `${request.itemName} ${action} was approved and is scheduled.`
     : status === "active"
@@ -1394,7 +1396,7 @@ async function showExpiryReminderNotification(
     extensionDurationHours
       ? [
           {
-            title: request.activationRequirements?.approval
+            title: request.activationRequirements?.isApprovalRequired
               ? `Request ${formatExtensionDuration(extensionDurationHours)}`
               : `Extend ${formatExtensionDuration(extensionDurationHours)}`
           },
@@ -3133,20 +3135,27 @@ async function performPortalRecoveryVerification(): Promise<void> {
     enabledTargets.has(target) && hasRequiredPortalToken(target, scannedTokens)
   );
   if (verificationTargets.length) {
-    const [referenceData, snapshot] = await Promise.all([
-      loadReferenceData(),
-      getActivationSnapshot(verificationTargets, "core", "all")
-    ]);
-    await saveReferenceData(learnReferenceDataFromItems(
-      referenceData,
-      [...snapshot.eligible.items, ...snapshot.active.items]
-    ));
-    await closeVerifiedRecoveryTabs(
-      await getTokenStatus(),
-      await loadDataCache(),
-      verificationTargets,
-      journeyCreatedAt
-    );
+    // A changed Graph session or a slow Azure read must not hold back a
+    // different source that has already verified both of its endpoints.
+    const journey = journeyCreatedAt;
+    const results = await Promise.allSettled(verificationTargets.map(async (target) => {
+      const snapshot = await getActivationSnapshot([target], "core", "all");
+      if ((snapshot.refreshed?.[target]?.startedAt ?? journey) < journey) {
+        // A shared read started before this journey. Verify again once it has drained.
+        await schedulePortalRecoveryVerification();
+        return;
+      }
+      await closeVerifiedRecoveryTabs(await getTokenStatus(), undefined, [target], journey);
+      return { target, snapshot };
+    }));
+    const [currentTokens, references] = await Promise.all([getTokenStatus(), loadReferenceData()]);
+    const items = results.flatMap((result) => {
+      if (result.status !== "fulfilled" || !result.value) return [];
+      const { target, snapshot } = result.value;
+      if (buildTargetCacheKey(currentTokens, target) !== buildTargetCacheKey(snapshot.tokenStatus, target)) return [];
+      return [...snapshot.eligible.items, ...snapshot.active.items];
+    });
+    if (items.length) await saveReferenceData(learnReferenceDataFromItems(references, items));
   }
 
   status = await getPortalRecoveryStatus(apis, Date.now(), await getTokenStatus());
@@ -3257,7 +3266,7 @@ async function storeCapturedToken(
     const currentToken = tokens.azureManagementToken;
     if (currentToken) {
       const currentValidation = validateCapturedToken(currentToken, tokenKind, timestamp);
-      if (currentValidation.ok && shouldKeepCurrentToken(currentValidation.decoded, validation.decoded, tokenKind, timestamp)) {
+      if (currentValidation.ok && Number(currentValidation.decoded.exp) >= Number(validation.decoded.exp)) {
         return { remove, result: false };
       }
     }
@@ -3312,14 +3321,14 @@ function getCapturedGraphTokenUpdate(
 ): Partial<StoredTokens> {
   const updates: Partial<StoredTokens> = {};
 
-  if (shouldStoreGenericGraphToken(tokens.graphToken, decoded, timestamp)) {
+  if (shouldStoreGraphToken(tokens.graphToken, token, decoded, timestamp)) {
     updates.graphToken = token;
     updates.tokenTimestamp = timestamp;
     updates.tokenSource = source;
   }
 
   for (const target of getGraphTokenTargets(decoded)) {
-    if (shouldStoreTargetGraphToken(tokens, target, token, decoded, timestamp)) {
+    if (shouldStoreGraphToken(getStoredGraphTokenForTarget(tokens, target), token, decoded, timestamp, target)) {
       Object.assign(updates, getGraphTokenStorageUpdate(target, token, source, timestamp));
     }
   }
@@ -3327,22 +3336,13 @@ function getCapturedGraphTokenUpdate(
   return updates;
 }
 
-function shouldStoreGenericGraphToken(currentToken: string | undefined, incoming: Record<string, unknown>, timestamp: number): boolean {
-  if (!currentToken) {
-    return true;
-  }
-  const currentValidation = validateCapturedToken(currentToken, "graph", timestamp);
-  return !currentValidation.ok || !shouldKeepCurrentToken(currentValidation.decoded, incoming, "graph", timestamp);
-}
-
-function shouldStoreTargetGraphToken(
-  tokens: StoredTokens,
-  target: GraphTokenTarget,
+function shouldStoreGraphToken(
+  currentToken: string | undefined,
   incomingToken: string,
   incoming: Record<string, unknown>,
-  timestamp: number
+  timestamp: number,
+  target?: GraphTokenTarget
 ): boolean {
-  const currentToken = getStoredGraphTokenForTarget(tokens, target);
   if (!currentToken) {
     return true;
   }
@@ -3351,27 +3351,7 @@ function shouldStoreTargetGraphToken(
   }
 
   const currentValidation = validateCapturedToken(currentToken, "graph", timestamp);
-  if (!currentValidation.ok) {
-    return true;
-  }
-
-  const currentScore = getGraphTokenTargetScore(currentValidation.decoded, target);
-  const incomingScore = getGraphTokenTargetScore(incoming, target);
-  if (currentScore !== incomingScore) {
-    return incomingScore > currentScore;
-  }
-  const currentAuthScore = getGraphTokenAuthStrengthScore(currentValidation.decoded);
-  const incomingAuthScore = getGraphTokenAuthStrengthScore(incoming);
-  if (currentAuthScore !== incomingAuthScore) {
-    return incomingAuthScore > currentAuthScore;
-  }
-  const lifetimePreference = shouldKeepCurrentForUsableLifetime(currentValidation.decoded, incoming, timestamp);
-  if (lifetimePreference !== undefined) {
-    return !lifetimePreference;
-  }
-  const currentExpiry = Number(currentValidation.decoded.exp) || 0;
-  const incomingExpiry = Number(incoming.exp) || 0;
-  return incomingExpiry >= currentExpiry;
+  return !currentValidation.ok || compareGraphTokenClaims(currentValidation.decoded, incoming, target, timestamp) > 0;
 }
 
 function getGraphTokenStorageUpdate(
@@ -3392,51 +3372,6 @@ function getGraphTokenStorageUpdate(
     graphPimGroupTokenTimestamp: timestamp,
     graphPimGroupTokenSource: source
   };
-}
-
-function shouldKeepCurrentToken(
-  current: Record<string, unknown>,
-  incoming: Record<string, unknown>,
-  tokenKind: TokenKind,
-  now = Date.now()
-): boolean {
-  const currentScore = getTokenCaptureScore(current, tokenKind);
-  const incomingScore = getTokenCaptureScore(incoming, tokenKind);
-  if (currentScore !== incomingScore) {
-    return currentScore > incomingScore;
-  }
-  if (tokenKind === "graph") {
-    const currentAuthScore = getGraphTokenAuthStrengthScore(current);
-    const incomingAuthScore = getGraphTokenAuthStrengthScore(incoming);
-    if (currentAuthScore !== incomingAuthScore) {
-      return currentAuthScore > incomingAuthScore;
-    }
-  }
-  const lifetimePreference = shouldKeepCurrentForUsableLifetime(current, incoming, now);
-  if (lifetimePreference !== undefined) {
-    return lifetimePreference;
-  }
-  const currentExpiry = Number(current.exp) || 0;
-  const incomingExpiry = Number(incoming.exp) || 0;
-  return currentExpiry >= incomingExpiry;
-}
-
-function shouldKeepCurrentForUsableLifetime(
-  current: Record<string, unknown>,
-  incoming: Record<string, unknown>,
-  now: number
-): boolean | undefined {
-  const usableAfter = Math.floor(now / 1000) + 5 * 60;
-  const currentUsable = Number(current.exp) >= usableAfter;
-  const incomingUsable = Number(incoming.exp) >= usableAfter;
-  return currentUsable === incomingUsable ? undefined : currentUsable;
-}
-
-function getTokenCaptureScore(decoded: Record<string, unknown>, tokenKind: TokenKind): number {
-  if (tokenKind === "azureManagement") {
-    return 1;
-  }
-  return getGraphTokenOverallScore(decoded) || 1;
 }
 
 async function getStoredTokens(): Promise<StoredTokens> {
@@ -3535,17 +3470,7 @@ function selectGraphTokenForStatus(tokens: StoredTokens): { token?: string; time
     }
   ];
 
-  return candidates
-    .filter((candidate) => Boolean(candidate.token && validateCapturedToken(candidate.token, "graph").ok))
-    .sort((a, b) => {
-      const aDecoded = decodeToken(a.token || "");
-      const bDecoded = decodeToken(b.token || "");
-      const scoreDelta = (bDecoded ? getTokenCaptureScore(bDecoded, "graph") : 0) - (aDecoded ? getTokenCaptureScore(aDecoded, "graph") : 0);
-      if (scoreDelta) {
-        return scoreDelta;
-      }
-      return (b.timestamp || 0) - (a.timestamp || 0);
-    })[0];
+  return selectBestStoredGraphTokenForTarget(candidates, undefined);
 }
 
 function getInvalidGraphTokenGroups(tokens: StoredTokens): Array<{ tokenKey: keyof StoredTokens; expectedToken: string; keys: string[] }> {
@@ -4404,39 +4329,13 @@ async function getPimGroupPolicyRequirementsBestEffort(
           graphToken,
           signal
         );
-        const requirementsByRole = buildRolePolicyRequirementMap(assignments);
-        const byAccess: Record<string, Partial<ActivationRequirements>> = {};
-        for (const assignment of assignments) {
-          const accessId = getPimGroupPolicyAccessId(assignment);
-          if (!accessId) continue;
-          const requirements = getRoleDefinitionLookupKeys(assignment.roleDefinitionId)
-            .concat(getRoleDefinitionLookupKeys(assignment.properties?.roleDefinitionId))
-            .concat(getRoleDefinitionLookupKeys(assignment.id))
-            .map((key) => requirementsByRole[key])
-            .find(Boolean);
-          if (requirements) byAccess[accessId] = requirements;
-        }
-        return [
-          groupId,
-          Object.keys(byAccess).length
-            ? byAccess
-            : Object.fromEntries(Object.entries(requirementsByRole).map(([, requirements]) => ["default", requirements]))
-        ] as const;
+        return [groupId, buildPimGroupPolicyRequirementMap(assignments)] as const;
       } catch {
         return [groupId, {}] as const;
       }
     }
   );
   return Object.fromEntries(entries);
-}
-
-function getPimGroupPolicyAccessId(assignment: RoleManagementPolicyAssignmentApi): "member" | "owner" | undefined {
-  const candidates = [assignment.roleDefinitionId, assignment.properties?.roleDefinitionId, assignment.id]
-    .filter((value): value is string => Boolean(value))
-    .map((value) => value.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean));
-  if (candidates.some((parts) => parts.includes("owner"))) return "owner";
-  if (candidates.some((parts) => parts.includes("member"))) return "member";
-  return undefined;
 }
 
 async function getGroupInfos(graphToken: string, groupIds: string[], signal?: AbortSignal): Promise<Record<string, GroupInfo>> {
@@ -5340,6 +5239,7 @@ async function fetchJsonOnce<T>(url: string, token: string, signal?: AbortSignal
   }, MICROSOFT_API_READ_TIMEOUT_MS, async (response) => {
     if (!response.ok) {
       const error = await readMicrosoftApiError(response);
+      if (error.status === 401 && !/\bHTTP 401\b/i.test(error.message)) error.message = `HTTP 401 · ${error.message}`;
       if (error.status === 403 && !/403|forbidden/i.test(error.message)) error.message = `HTTP 403 · ${error.message}`;
       throw error;
     }

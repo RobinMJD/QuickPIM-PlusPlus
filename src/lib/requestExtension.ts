@@ -55,7 +55,7 @@ export function getTrackedRequestExtensionSubmissionCopy(
 ): TrackedRequestExtensionSubmissionCopy {
   const duration = formatExtensionDuration(durationHours);
   const requiresApproval = status === "pendingApproval"
-    || (status === "submitted" && request.activationRequirements?.approval === true);
+    || (status === "submitted" && request.activationRequirements?.isApprovalRequired === true);
   if (requiresApproval) {
     return {
       title: "PIM extension awaiting approval",

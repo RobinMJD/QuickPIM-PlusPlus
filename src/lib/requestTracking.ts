@@ -1182,7 +1182,7 @@ function sanitizeActivationRequirements(value: unknown): ActivationItem["activat
   const requirements: NonNullable<ActivationItem["activationRequirements"]> = {
     ...(typeof value.justification === "boolean" ? { justification: value.justification } : {}),
     ...(typeof value.ticket === "boolean" ? { ticket: value.ticket } : {}),
-    ...(typeof value.approval === "boolean" ? { approval: value.approval } : {}),
+    ...(typeof value.isApprovalRequired === "boolean" ? { isApprovalRequired: value.isApprovalRequired } : {}),
     ...(maxDurationHours ? { maxDurationHours } : {})
   };
   return Object.keys(requirements).length ? requirements : undefined;

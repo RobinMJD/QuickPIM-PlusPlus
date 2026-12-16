@@ -361,6 +361,10 @@ export function mergeEligibleWithActive(
       ...item.activationRequirements,
       ...activeItem?.activationRequirements
     };
+    // A status update can carry a policy from an older eligibility snapshot.
+    if (item.activationRequirements || item.activationPolicyState) {
+      activationRequirements.isApprovalRequired = item.activationRequirements?.isApprovalRequired;
+    }
     return activeItem
       ? {
           ...item,
@@ -466,7 +470,7 @@ export function getRowActionState(item: ActivationItem | undefined, now = Date.n
     return { mode: "activate", selectable: true };
   }
   if (item.status === "pendingApproval") {
-    return { selectable: false, reason: "This request is pending approval." };
+    return { selectable: false, reason: item.pendingApprovalRequestId ? "This request is pending approval." : "This request is pending." };
   }
   if (item.status === "scheduled") {
     return { selectable: false, reason: "This activation is scheduled. Access starts when Microsoft confirms the assignment." };
@@ -510,6 +514,10 @@ export function getRowActionState(item: ActivationItem | undefined, now = Date.n
   return { selectable: false, reason: "This item cannot be requested from here." };
 }
 
+export function requiresActivationApproval(item: ActivationItem): boolean {
+  return item.activationPolicyState !== "pending" && item.activationRequirements?.isApprovalRequired === true;
+}
+
 export function getRowPolicySummary(item: ActivationItem): string[] {
   if (item.activationPolicyState === "pending") {
     const activeUntil = item.status === "active" && item.activeUntil ? `Active until: ${item.activeUntil.slice(0, 10)}` : undefined;
@@ -519,7 +527,8 @@ export function getRowPolicySummary(item: ActivationItem): string[] {
   const maxDuration = requirements.maxDurationHours
     ? `Max duration: ${formatDurationLabel(requirements.maxDurationHours)}`
     : "Max duration: tenant policy default";
-  const approval = requirements.approval ? "Approval required" : "Approval not required";
+  const approval = requiresActivationApproval(item) ? "Approval required"
+    : requirements.isApprovalRequired === false ? "Approval not required" : undefined;
   const justification = requirements.justification === false ? "Reason not required" : "Reason required";
   const ticket = requirements.ticket ? "Ticket required" : "Ticket not required";
   const activeUntil = item.status === "active" && item.activeUntil ? `Active until: ${item.activeUntil.slice(0, 10)}` : undefined;
@@ -599,7 +608,7 @@ export function getBundlePreflight(
     blockedCount,
     needsJustification,
     needsTicket: requirements.needsTicket,
-    needsApproval: readyItems.some((item) => item.activationRequirements?.approval === true),
+    needsApproval: readyItems.some(requiresActivationApproval),
     strictestMaxDurationHours,
     durationHours,
     isBlocked,
@@ -673,7 +682,7 @@ export function getRemainingActivationTimeUpdateDelay(activeUntil: string | unde
 export function getActivationStatusTitle(item: ActivationItem, now = Date.now()): string | undefined {
   if (item.status === "scheduled") return getRowActionState(item, now).reason;
   if (item.status === "pendingApproval") {
-    return item.activationRequirements?.approval
+    return item.pendingApprovalRequestId
       ? "Activation request is waiting for approval."
       : "Activation request is pending.";
   }
@@ -688,6 +697,9 @@ export function getActivationStatusTitle(item: ActivationItem, now = Date.now())
 }
 
 export function formatActivationItemStatusLabel(item: ActivationItem): string {
+  // Submitted and provisioning rows also block duplicate requests, but only
+  // confirmed approval requests have an approval ID in this state.
+  if (item.status === "pendingApproval" && !item.pendingApprovalRequestId) return "Request pending";
   const activeAssignmentType = getEffectiveActiveAssignmentType(item);
   if (activeAssignmentType === "activated") {
     return "PIM active";

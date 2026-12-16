@@ -62,16 +62,18 @@ export function buildDirectoryRoleDefinitionNameMap(
   return Object.fromEntries(entries);
 }
 
+type ActivationRequirements = NonNullable<ActivationItem["activationRequirements"]>;
+
 export function extractActivationRequirementsFromPolicyRules(
   rules: RoleManagementPolicyRuleApi[]
-): Partial<NonNullable<ActivationItem["activationRequirements"]>> {
+): ActivationRequirements {
   const endUserAssignmentRules = rules.filter(isEndUserAssignmentRule);
   const expirationRule = endUserAssignmentRules.find((rule) => rule.id === "Expiration_EndUser_Assignment" || rule.maximumDuration);
   const enablementRule = endUserAssignmentRules.find((rule) => rule.id === "Enablement_EndUser_Assignment" || rule.enabledRules);
-  const approvalRule = endUserAssignmentRules.find(isApprovalRule);
+  const approvalRules = endUserAssignmentRules.filter(isApprovalRule);
   const enabledRules = enablementRule?.enabledRules || [];
   const maximumDuration = expirationRule?.maximumDuration;
-  const requirements: Partial<NonNullable<ActivationItem["activationRequirements"]>> = {};
+  const requirements: ActivationRequirements = {};
 
   if (maximumDuration) {
     requirements.maxDurationHours = parseIsoDurationMs(maximumDuration) / 3600000;
@@ -82,28 +84,54 @@ export function extractActivationRequirementsFromPolicyRules(
     requirements.ticket = enabledRules.includes("Ticketing");
   }
 
-  if (approvalRule?.setting?.isRequestorJustificationRequired === true) {
+  if (endUserAssignmentRules.some((rule) => rule.setting?.isRequestorJustificationRequired === true)) {
     requirements.justification = true;
   }
 
-  if (approvalRule?.setting && isApprovalRequired(approvalRule.setting)) {
-    requirements.approval = true;
+  // Microsoft can retain approval stages and a mode even for self-activation.
+  // Only an explicit, unambiguous end-user assignment flag answers this question.
+  const flags = approvalRules.map((rule) => rule.setting?.isApprovalRequired);
+  if (typeof flags[0] === "boolean" && flags.every((flag) => flag === flags[0])) {
+    requirements.isApprovalRequired = flags[0];
   }
 
   return requirements;
 }
 
-export function buildRolePolicyRequirementMap(
-  assignments: RoleManagementPolicyAssignmentApi[]
-): Record<string, Partial<NonNullable<ActivationItem["activationRequirements"]>>> {
-  const entries = assignments.flatMap((assignment) => {
-    const rules = getPolicyAssignmentRules(assignment);
-    if (!rules.length) {
-      return [];
-    }
-    const requirements = extractActivationRequirementsFromPolicyRules(rules);
-    return getPolicyAssignmentKeys(assignment).map((key) => [key, requirements] as const);
+export function buildRolePolicyRequirementMap(assignments: RoleManagementPolicyAssignmentApi[]): Record<string, ActivationRequirements> {
+  return mapPolicyRequirements(assignments, getPolicyAssignmentKeys);
+}
+
+export function buildPimGroupPolicyRequirementMap(assignments: RoleManagementPolicyAssignmentApi[]): Record<string, ActivationRequirements> {
+  const byAccess = mapPolicyRequirements(assignments, (assignment) => {
+    const parts = [assignment.roleDefinitionId, assignment.properties?.roleDefinitionId, assignment.id]
+      .join(" ").toLowerCase().split(/[^a-z0-9]+/);
+    const matches = ["member", "owner"].filter((access) => parts.includes(access));
+    return matches.length === 1 ? matches : [];
   });
+  if (Object.keys(byAccess).length) return byAccess;
+
+  // An unscoped group rule cannot prove whether membership or ownership needs approval.
+  const fallback = Object.values(buildRolePolicyRequirementMap(assignments)).at(-1);
+  return fallback ? { default: { ...fallback, isApprovalRequired: undefined } } : {};
+}
+
+function mapPolicyRequirements(
+  assignments: RoleManagementPolicyAssignmentApi[],
+  keysFor: (assignment: RoleManagementPolicyAssignmentApi) => string[]
+): Record<string, ActivationRequirements> {
+  const entries = new Map<string, ActivationRequirements>();
+  for (const assignment of assignments) {
+    const rules = getPolicyAssignmentRules(assignment);
+    if (!rules.length) continue;
+    const requirements = extractActivationRequirementsFromPolicyRules(rules);
+    for (const key of keysFor(assignment)) {
+      const previous = entries.get(key);
+      entries.set(key, previous && previous.isApprovalRequired !== requirements.isApprovalRequired
+        ? { ...requirements, isApprovalRequired: undefined }
+        : requirements);
+    }
+  }
   return Object.fromEntries(entries);
 }
 
@@ -148,7 +176,8 @@ export function applyActivationRequirements<T extends ActivationItem>(
     ...item,
     activationRequirements: {
       ...item.activationRequirements,
-      ...requirements
+      ...requirements,
+      isApprovalRequired: requirements.isApprovalRequired
     }
   };
 }
@@ -516,14 +545,15 @@ function getPolicyAssignmentKeys(assignment: RoleManagementPolicyAssignmentApi):
 }
 
 function getPolicyAssignmentRules(assignment: RoleManagementPolicyAssignmentApi): RoleManagementPolicyRuleApi[] {
-  return (
-    assignment.policy?.rules ||
-    assignment.policy?.effectiveRules ||
-    assignment.properties?.effectiveRules ||
-    assignment.properties?.policy?.rules ||
-    assignment.properties?.policy?.effectiveRules ||
-    []
-  );
+  // Keep the existing precedence for duration and enablement. Check all
+  // approval flags so configured rules cannot mask conflicting effective ones.
+  return [
+    assignment.policy?.rules,
+    assignment.policy?.effectiveRules,
+    assignment.properties?.effectiveRules,
+    assignment.properties?.policy?.rules,
+    assignment.properties?.policy?.effectiveRules
+  ].flatMap((rules) => Array.isArray(rules) ? rules : []);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -703,35 +733,16 @@ function isEndUserAssignmentRule(rule: RoleManagementPolicyRuleApi): boolean {
   const target = rule.target;
   return (
     (target?.caller === "EndUser" && target.level === "Assignment") ||
-    Boolean(rule.id?.includes("_EndUser_Assignment"))
+    (typeof rule.id === "string" && rule.id.includes("_EndUser_Assignment"))
   );
 }
 
 function isApprovalRule(rule: RoleManagementPolicyRuleApi): boolean {
-  return (
-    rule.id === "Approval_EndUser_Assignment" ||
-    rule.ruleType === "ApprovalRule" ||
-    Boolean(rule.setting && isApprovalSetting(rule.setting))
-  );
-}
-
-function isApprovalSetting(setting: NonNullable<RoleManagementPolicyRuleApi["setting"]>): boolean {
-  return (
-    setting.isApprovalRequired !== undefined ||
-    setting.isRequestorJustificationRequired !== undefined ||
-    setting.approvalMode !== undefined ||
-    setting.approvalStages !== undefined
-  );
-}
-
-function isApprovalRequired(setting: NonNullable<RoleManagementPolicyRuleApi["setting"]>): boolean {
-  if (setting.isApprovalRequired === true) {
-    return true;
-  }
-  if (Array.isArray(setting.approvalStages) && setting.approvalStages.length > 0) {
-    return true;
-  }
-  return typeof setting.approvalMode === "string" && !/^noapproval$/i.test(setting.approvalMode.replace(/\s+/g, ""));
+  if (rule.target?.caller !== undefined && rule.target.caller !== "EndUser") return false;
+  if (rule.target?.level !== undefined && rule.target.level !== "Assignment") return false;
+  if (rule.ruleType !== undefined && (typeof rule.ruleType !== "string" || !rule.ruleType.endsWith("ApprovalRule"))) return false;
+  if (rule.id !== undefined) return rule.id === "Approval_EndUser_Assignment";
+  return rule.target?.caller === "EndUser" && rule.target.level === "Assignment" && Boolean(rule.setting);
 }
 
 function extractScopeFromRoleDefinitionId(roleDefinitionId: string, subscriptionId?: string): string {

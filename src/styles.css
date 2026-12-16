@@ -2379,76 +2379,6 @@ a.btn {
   height: 17px;
 }
 
-.justification-shortcuts {
-  display: grid;
-  gap: 5px;
-}
-
-.justification-view-switch {
-  display: inline-grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  justify-self: start;
-  width: 132px;
-  padding: 2px;
-  border: 1px solid #cbd5e1;
-  border-radius: 6px;
-  background: #f1f5f9;
-}
-
-.justification-view-switch button {
-  min-height: 24px;
-  border-radius: 4px;
-  padding: 3px 8px;
-  color: #64748b;
-  cursor: pointer;
-  font-size: 10px;
-  font-weight: 800;
-  line-height: 1;
-}
-
-.justification-view-switch button.active {
-  background: #ffffff;
-  color: #1d4ed8;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.12);
-}
-
-.justification-view-switch button:disabled {
-  cursor: not-allowed;
-  opacity: 0.4;
-}
-
-.justification-picker-list {
-  display: grid;
-  gap: 3px;
-  max-height: 100px;
-  overflow: auto;
-  padding: 4px;
-  border: 1px solid #d9dee7;
-  border-radius: 6px;
-  background: #f8fafc;
-}
-
-.justification-picker-option {
-  display: flex;
-  min-width: 0;
-  overflow-wrap: anywhere;
-  justify-content: flex-start;
-  width: 100%;
-  min-height: 26px;
-  border-radius: 4px;
-  padding: 5px 7px;
-  color: #334155;
-  cursor: pointer;
-  font-size: 11px;
-  line-height: 1.3;
-  text-align: left;
-}
-
-.justification-picker-option:hover,
-.justification-picker-option:focus-visible {
-  background: #e2e8f0;
-}
-
 .required-marker {
   color: #dc2626;
   font-weight: 900;
@@ -2590,10 +2520,6 @@ a.btn {
   width: 16px;
   height: 16px;
   stroke-width: 2;
-}
-
-.activation-bar .justification-shortcuts {
-  gap: 6px;
 }
 
 .activation-form-field {
@@ -4408,8 +4334,7 @@ body.dark-mode .checkbox-option,
 body.dark-mode .bundle-card,
 body.dark-mode .permission-row,
 body.dark-mode .activity-row,
-body.dark-mode .request-row,
-body.dark-mode .justification-picker-list {
+body.dark-mode .request-row {
   background: #0f172a;
   border-color: #334155;
 }
@@ -4857,29 +4782,6 @@ body.dark-mode .inline-copy-button.copied {
 body.dark-mode .inline-copy-button.error {
   background: #7f1d1d;
   color: #fecaca;
-}
-
-body.dark-mode .justification-view-switch {
-  border-color: #475569;
-  background: #0f172a;
-}
-
-body.dark-mode .justification-view-switch button {
-  color: #94a3b8;
-}
-
-body.dark-mode .justification-view-switch button.active {
-  background: #334155;
-  color: #bfdbfe;
-}
-
-body.dark-mode .justification-picker-option {
-  color: #e2e8f0;
-}
-
-body.dark-mode .justification-picker-option:hover,
-body.dark-mode .justification-picker-option:focus-visible {
-  background: #334155;
 }
 
 body.dark-mode .preference-section {

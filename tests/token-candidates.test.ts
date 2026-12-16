@@ -1,12 +1,59 @@
 import { describe, expect, test } from "vitest";
 import {
+  compareGraphTokenClaims,
   selectBestStoredGraphTokenForTarget,
   selectPortalTokenCandidates
 } from "../src/lib/tokenCandidates";
 
 const NOW = Date.parse("2026-07-15T10:00:00.000Z");
+const graphClaims = {
+  aud: "https://graph.microsoft.com",
+  tid: "tenant-1",
+  oid: "user-1",
+  scp: "RoleAssignmentSchedule.ReadWrite.Directory PrivilegedAssignmentSchedule.ReadWrite.AzureADGroup"
+};
+const broadScopes = `${graphClaims.scp} RoleEligibilitySchedule.Read.Directory PrivilegedEligibilitySchedule.Read.AzureADGroup`;
 
 describe("portal token candidate selection", () => {
+  test("both Graph sources prefer a usable grant over extra scopes at the five-minute write cutoff", () => {
+    const deadline = NOW + 5 * 60_000;
+    const near = createToken({ ...graphClaims, scp: broadScopes, exp: deadline / 1000 });
+    const fresh = createToken({ ...graphClaims, exp: (deadline + 1_000) / 1000 });
+    for (const tokens of [[near, fresh], [fresh, near]]) {
+      expect(selectPortalTokenCandidates(tokens, { now: NOW }).map((entry) => entry.token)).toEqual([fresh]);
+      for (const target of [undefined, "directoryRole", "pimGroup"] as const) {
+        const stored = tokens.map((token) => ({ token, timestamp: token === near ? NOW : NOW - 1_000 }));
+        expect(selectBestStoredGraphTokenForTarget(stored, target, NOW)?.token).toBe(fresh);
+        // Both pass the safety window here, so the broader grant is still preferred.
+        expect(selectBestStoredGraphTokenForTarget(stored, target, NOW - 1_000)?.token).toBe(near);
+      }
+    }
+  });
+
+  test("freshness cannot replace activation scopes or a stronger authentication context", () => {
+    const challenged = createToken({ ...graphClaims, amr: ["mfa"], exp: NOW / 1000 + 90 });
+    const ordinary = createToken({ ...graphClaims, exp: NOW / 1000 + 3600 });
+    const readOnly = createToken({ ...graphClaims, amr: ["mfa"], exp: NOW / 1000 + 7200,
+      scp: "RoleEligibilitySchedule.Read.Directory PrivilegedEligibilitySchedule.Read.AzureADGroup" });
+    const tokens = [ordinary, readOnly, challenged];
+    expect(selectPortalTokenCandidates(tokens, { now: NOW }).map((entry) => entry.token)).toEqual([challenged]);
+    for (const target of ["directoryRole", "pimGroup"] as const) {
+      expect(selectBestStoredGraphTokenForTarget(tokens.map((token) => ({ token })), target, NOW)?.token).toBe(challenged);
+    }
+  });
+
+  test("equivalent grants keep the current generation regardless of portal scan order", () => {
+    const first = { ...graphClaims, exp: NOW / 1000 + 3600, jti: "grant-a" };
+    const second = { ...first, jti: "grant-b" };
+    for (const target of [undefined, "directoryRole", "pimGroup"] as const) {
+      expect(compareGraphTokenClaims(first, second, target, NOW)).toBe(0);
+      expect(compareGraphTokenClaims(second, first, target, NOW)).toBe(0);
+    }
+    const candidates = [createToken(first), createToken(second)];
+    expect(selectPortalTokenCandidates(candidates, { now: NOW }))
+      .toEqual(selectPortalTokenCandidates([...candidates].reverse(), { now: NOW }));
+  });
+
   test("cannot let an unrepresentable high-scoring expiry displace a usable token", () => {
     const claims = { aud: "https://graph.microsoft.com", tid: "tenant-1", oid: "user-1", scp: "RoleAssignmentSchedule.ReadWrite.Directory" };
     const usable = createToken({ ...claims, exp: (NOW + 60_250) / 1000 });

@@ -779,7 +779,7 @@ describe("popup model helpers", () => {
       ...directoryRole,
       status: "pendingApproval",
       activationRequirements: {
-        approval: true
+        isApprovalRequired: true
       }
     };
     const activeOnlyRole: ActivationItem = {
@@ -800,7 +800,7 @@ describe("popup model helpers", () => {
         ...directoryRole,
         status: "pendingApproval",
         activationRequirements: {
-          approval: true
+          isApprovalRequired: true
         }
       }
     ]);
@@ -885,7 +885,7 @@ describe("popup model helpers", () => {
       )
     ).toBe("Active until 2026-05-18 14:00 (about 1 hour 30 minutes remaining)");
     expect(getActiveStatusTitle({ ...directoryRole, status: "active" })).toBeUndefined();
-    expect(getActivationStatusTitle({ ...directoryRole, status: "pendingApproval", activationRequirements: { approval: true } })).toBe(
+    expect(getActivationStatusTitle({ ...directoryRole, status: "pendingApproval", pendingApprovalRequestId: "approval-1" })).toBe(
       "Activation request is waiting for approval."
     );
     expect(formatActivationStatusLabel("pendingApproval")).toBe("Awaiting approval");

@@ -46,6 +46,7 @@ const DIAGNOSTIC_OPERATIONS = new Set<AccessDiagnosticOperation>([
 const FAILURE_KINDS = new Set<AccessFailureKind>([
   "missingToken",
   "expiredToken",
+  "rejectedToken",
   "missingCapability",
   "forbidden",
   "claimsChallenge",
@@ -890,7 +891,7 @@ function sanitizeActivationRequirements(value: unknown): ActivationItem["activat
   const result: NonNullable<ActivationItem["activationRequirements"]> = {
     ...(typeof value.justification === "boolean" ? { justification: value.justification } : {}),
     ...(typeof value.ticket === "boolean" ? { ticket: value.ticket } : {}),
-    ...(typeof value.approval === "boolean" ? { approval: value.approval } : {}),
+    ...(typeof value.isApprovalRequired === "boolean" ? { isApprovalRequired: value.isApprovalRequired } : {}),
     ...(Number.isFinite(maxDurationHours) && maxDurationHours >= 0.5 && maxDurationHours <= 24 ? { maxDurationHours } : {})
   };
   return Object.keys(result).length ? result : undefined;

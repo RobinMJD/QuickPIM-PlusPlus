@@ -85,7 +85,7 @@ describe("tracked PIM request extension", () => {
 
   test("distinguishes approval-required extension submissions from scheduled continuations", () => {
     expect(getTrackedRequestExtensionSubmissionCopy(
-      { itemName: "Global Reader", activationRequirements: { approval: true } },
+      { itemName: "Global Reader", activationRequirements: { isApprovalRequired: true } },
       0.5,
       "pendingApproval"
     )).toEqual({
@@ -94,7 +94,7 @@ describe("tracked PIM request extension", () => {
       requiresApproval: true
     });
     expect(getTrackedRequestExtensionSubmissionCopy(
-      { itemName: "Global Reader", activationRequirements: { approval: true } },
+      { itemName: "Global Reader", activationRequirements: { isApprovalRequired: true } },
       1,
       "scheduled"
     )).toEqual({
@@ -103,7 +103,7 @@ describe("tracked PIM request extension", () => {
       requiresApproval: false
     });
     expect(getTrackedRequestExtensionSubmissionCopy(
-      { itemName: "Global Reader", activationRequirements: { approval: true } },
+      { itemName: "Global Reader", activationRequirements: { isApprovalRequired: true } },
       2,
       "submitted"
     ).requiresApproval).toBe(true);
@@ -111,7 +111,7 @@ describe("tracked PIM request extension", () => {
 
   test("tracks an approval-required continuation without treating its future window as active", () => {
     const continuation = createTrackedPimRequest({
-      item: { ...directoryRole, activationRequirements: { ...directoryRole.activationRequirements, approval: true } },
+      item: { ...directoryRole, activationRequirements: { ...directoryRole.activationRequirements, isApprovalRequired: true } },
       action: "activate",
       requestId: "approval-extension",
       payload: { status: "PendingApproval" },

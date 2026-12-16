@@ -13,7 +13,7 @@ export type PortalRecoveryState = "idle" | "waiting" | "interactionRequired";
 export type PortalRecoveryInteractionReason = "signIn" | "microsoftPrompt";
 export type PopupRequestMode = "activate" | "deactivate";
 export type AccessDiagnosticOperation = "eligible" | "active" | "policy" | "nameLookup" | "activation" | "deactivation";
-export type AccessFailureKind = "missingToken" | "expiredToken" | "missingCapability" | "forbidden" | "claimsChallenge" | "network" | "unknown";
+export type AccessFailureKind = "missingToken" | "expiredToken" | "rejectedToken" | "missingCapability" | "forbidden" | "claimsChallenge" | "network" | "unknown";
 export type ActivationPolicyState = "pending" | "ready";
 
 export interface UsageStats {
@@ -59,7 +59,9 @@ export interface BaseActivationItem {
   activationRequirements?: {
     justification?: boolean;
     ticket?: boolean;
-    approval?: boolean;
+    // Only the explicit activation policy flag. Older caches used "approval"
+    // for guesses based on configured stages, which cannot be trusted.
+    isApprovalRequired?: boolean;
     maxDurationHours?: number;
   };
   raw?: unknown;

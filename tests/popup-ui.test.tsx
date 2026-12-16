@@ -313,10 +313,12 @@ describe("popup loading UI", () => {
         active: { items: [], errors: [], diagnostics: [] }
       }
     });
-    const filter = document.querySelector<HTMLSelectElement>('[aria-label="Filter by source"]')!;
-    filter.value = "pimGroup";
-    filter.dispatchEvent(new Event("change", { bubbles: true }));
-    await waitFor(() => expect(document.body.textContent).toContain("Privileged Group"));
+    const groups = document.querySelector<HTMLButtonElement>('.source-tabs button[aria-label="PIM Groups"]')!;
+    expect(groups.getAttribute("aria-pressed")).toBe("false");
+    groups.click();
+    await waitFor(() => expect(groups.getAttribute("aria-pressed")).toBe("true"));
+    await waitFor(() => expect(document.querySelector(".access-list")?.textContent).toContain("Privileged Group"));
+    expect(document.querySelector(".access-list")?.textContent).not.toContain("Reader");
     expect(document.querySelector(".refresh-progress-panel")).toBeTruthy();
 
     azureSnapshot.resolve({
@@ -401,7 +403,7 @@ describe("popup loading UI", () => {
       data: [{
         ...role,
         activationPolicyState: "ready",
-        activationRequirements: { justification: true, ticket: false, approval: false, maxDurationHours: 1 }
+        activationRequirements: { justification: true, ticket: false, isApprovalRequired: false, maxDurationHours: 1 }
       }]
     });
     await waitFor(() => {
@@ -817,7 +819,7 @@ describe("popup compact controls", () => {
     expect(sendMessage).not.toHaveBeenCalledWith(expect.objectContaining({ action: "getActivationSnapshot" }));
   });
 
-  test("renders cached data before renewing a near-expiry token and avoids an unnecessary role refetch", async () => {
+  test.each([false, true])("shows the cached role during a portal scan and rechecks only a new generation (renewed=%s)", async (renewed) => {
     document.body.innerHTML = '<div id="root"></div>';
     const eligibleItem: ActivationItem = {
       id: "directoryRole:reader:/",
@@ -837,8 +839,9 @@ describe("popup compact controls", () => {
           hasToken: true,
           tenantId: "tenant-1",
           principalId: "principal-1",
+          capturedAt: 1,
           expiresInMinutes: 5,
-          expiresAt: "2026-07-14T10:05:00.000Z",
+          expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
           grantedScopes: ["RoleAssignmentSchedule.ReadWrite.Directory"]
         }
       },
@@ -849,9 +852,9 @@ describe("popup compact controls", () => {
       graphTargets: {
         directoryRole: {
           ...initialTokens.graphTargets.directoryRole,
-          capturedAt: 2,
+          capturedAt: renewed ? 2 : 1,
           expiresInMinutes: 60,
-          expiresAt: "2026-07-14T11:00:00.000Z"
+          expiresAt: new Date(Date.now() + 60 * 60_000).toISOString()
         }
       }
     };
@@ -888,7 +891,11 @@ describe("popup compact controls", () => {
         return tokenRefresh.promise;
       }
       if (message.action === "getActivationSnapshot") {
-        throw new Error("A same-capability token renewal must not invalidate fresh role data.");
+        return Promise.resolve({ success: true, data: {
+          eligible: { items: [eligibleItem], errors: [], diagnostics: [] },
+          active: { items: [], errors: [], diagnostics: [] },
+          tokenStatus: renewedTokens
+        } });
       }
       return Promise.resolve({ success: true, data: true });
     });
@@ -916,8 +923,10 @@ describe("popup compact controls", () => {
       success: true,
       data: { tokenStatus: renewedTokens, tabsFound: 1, tabsScanned: 1, captured: ["graph"] }
     });
-    await waitFor(() => expect(document.querySelector(".refresh-progress-panel")).toBeFalsy());
-    expect(sendMessage).not.toHaveBeenCalledWith(expect.objectContaining({ action: "getActivationSnapshot" }));
+    await waitFor(() => expect(document.querySelector(".refresh-button.spinning")).toBeFalsy());
+    expect(sendMessage.mock.calls.filter(([message]) => message.action === "getActivationSnapshot")).toHaveLength(renewed ? 1 : 0);
+    expect(sendMessage).not.toHaveBeenCalledWith(expect.objectContaining({ action: "openPortalRecoveryTabs" }));
+    expect(document.body.textContent).toContain("Reader");
   });
 
   test("opens only the portal pages needed by enabled features from manual refresh", async () => {
@@ -1161,6 +1170,122 @@ describe("popup compact controls", () => {
     });
   });
 
+  test.each([
+    { manual: false, sameToken: false, scenario: "a background poll while PIM Groups still needs sign-in" },
+    { manual: true, sameToken: false, scenario: "a manual refresh joining a managed recovery" },
+    { manual: true, sameToken: true, scenario: "worker verification with unchanged token bytes" }
+  ])("replaces stale Entra roles after $scenario", async ({ manual, sameToken }) => {
+    document.body.innerHTML = '<div id="root"></div>';
+    const now = Date.now();
+    const healthy = {
+      ...verifiedTokens.graph, capturedAt: now - 2_000, expiresInMinutes: 45,
+      expiresAt: new Date(now + 45 * 60_000).toISOString()
+    };
+    const directory = { ...healthy, capturedAt: now, grantedScopes: ["RoleAssignmentSchedule.ReadWrite.Directory"] };
+    const previous = {
+      ...directory, capturedAt: now - 60_000, expiresInMinutes: 2,
+      expiresAt: new Date(now + 2 * 60_000).toISOString()
+    };
+    const missing = { hasToken: false };
+    const before = {
+      graph: manual ? previous : missing,
+      graphTargets: { directoryRole: manual ? previous : missing, pimGroup: missing },
+      azureManagement: manual ? missing : healthy
+    };
+    const after = sameToken ? before : { ...before, graph: directory, graphTargets: { ...before.graphTargets, directoryRole: directory } };
+    const role: ActivationItem = {
+      id: "directoryRole:reader:/", type: "directoryRole", roleDefinitionId: "reader", directoryScopeId: "/",
+      sourceName: "Global Reader", displayName: "Global Reader", principalId: "principal-1", scopeLabel: "Tenant", status: "eligible"
+    };
+    const oldRole = { ...role, id: "directoryRole:old:/", roleDefinitionId: "old", sourceName: "Old role", displayName: "Old role" };
+    const azure: ActivationItem = {
+      id: "azureRole:contributor:/subscriptions/sub-1", type: "azureRole", roleDefinitionId: "contributor", scope: "/subscriptions/sub-1",
+      sourceName: "Contributor", displayName: "Contributor", principalId: "principal-1", scopeLabel: "Production", status: "eligible"
+    };
+    const cache = (ready: boolean) => {
+      const cachedTokens = ready ? after : { ...before, graph: previous, graphTargets: { directoryRole: previous } };
+      const directoryRole = {
+        fetchedAt: ready ? Date.now() : now - 35 * 60_000,
+        cacheKey: buildTargetCacheKey(cachedTokens, "directoryRole"), errors: [], items: [ready ? role : oldRole]
+      };
+      const azureRole = { fetchedAt: now, cacheKey: buildTargetCacheKey(before, "azureRole"), errors: [], items: [azure] };
+      return {
+        eligibleByTarget: { directoryRole, ...(!manual && { azureRole }) },
+        activeByTarget: { directoryRole: { ...directoryRole, items: [] }, ...(!manual && { azureRole: { ...azureRole, items: [] } }) }
+      };
+    };
+    const storageData: Record<string, unknown> = {
+      [SETTINGS_KEY]: {
+        ...DEFAULT_SETTINGS,
+        preferences: {
+          ...DEFAULT_SETTINGS.preferences, autoEnabledFeaturesInitialized: true,
+          enabledFeatures: manual ? ["directoryRole"] : ["directoryRole", "pimGroup", "azureRole"]
+        }
+      },
+      [DATA_CACHE_KEY]: cache(false)
+    };
+    let recovered = false;
+    const sendMessage = vi.fn(async (message: { action: string; targets?: string[] }) => {
+      const tokenStatus = recovered ? after : before;
+      if (message.action === "getTokenStatus") return { success: true, data: tokenStatus };
+      if (message.action === "getPortalRecoveryStatus") {
+        const managedTargets = [...(recovered ? [] : ["directoryRole"]), ...(manual ? [] : ["pimGroup"])];
+        return { success: true, data: {
+          state: manual ? (recovered ? "idle" : "waiting") : "interactionRequired",
+          managedTargets, interactionTargets: manual ? [] : ["pimGroup"], grouped: managedTargets.length > 0,
+          interactionReason: manual ? undefined : "signIn"
+        } };
+      }
+      if (message.action === "openPortalRecoveryTabs") {
+        return { success: true, data: { requestedCount: 1, openedCount: 0, reusedCount: 1, managedCount: 1, grouped: true, journeyCreatedAt: now - 5_000 } };
+      }
+      if (message.action === "getActivationSnapshot") {
+        return { success: true, data: {
+          eligible: { items: [recovered ? role : oldRole], errors: [], diagnostics: [] },
+          active: { items: [], errors: [], diagnostics: [] }, tokenStatus
+        } };
+      }
+      return { success: true, data: true };
+    });
+    vi.stubGlobal("chrome", {
+      runtime: { getURL: (path: string) => `chrome-extension://quickpim/${path}`, sendMessage },
+      storage: {
+        local: {
+          get: vi.fn(async (keys: string | string[]) => Object.fromEntries((Array.isArray(keys) ? keys : [keys]).map((key) => [key, storageData[key]]))),
+          set: vi.fn(async (value: Record<string, unknown>) => Object.assign(storageData, value)),
+          remove: vi.fn(async () => undefined)
+        }
+      },
+      tabs: { create: vi.fn() }
+    });
+    vi.resetModules();
+    await import("../src/popup/main");
+    await waitFor(() => expect(document.body.textContent).toContain(manual ? "Old role" : "Contributor"));
+    if (manual) {
+      sendMessage.mockClear();
+      const refreshButton = document.querySelector<HTMLButtonElement>(".refresh-button");
+      expect(refreshButton?.disabled).toBe(false);
+      refreshButton?.click();
+      await waitFor(() => expect(sendMessage).toHaveBeenCalledWith({ action: "getPortalRecoveryStatus" }));
+    } else {
+      await waitFor(() => expect(document.body.textContent).toContain("Continue sign-in"));
+    }
+
+    // The worker has committed the recovered source. A popup poll must catch up even without a storage event.
+    recovered = true;
+    storageData[DATA_CACHE_KEY] = cache(true);
+    await waitFor(() => expect(document.body.textContent).toContain("Global Reader"), 3_000);
+    expect(document.body.textContent).not.toContain("Old role");
+    if (!manual) {
+      expect(document.body.textContent).toContain("Contributor");
+      expect(document.body.textContent).toContain("Continue sign-in");
+      expect(sendMessage).not.toHaveBeenCalledWith(expect.objectContaining({ action: "openPortalRecoveryTabs" }));
+    }
+    for (const [message] of sendMessage.mock.calls) {
+      if (message.action === "getActivationSnapshot") expect(message.targets).toEqual(["directoryRole"]);
+    }
+  });
+
   test("presents first use as one calm refresh step without duplicate access warnings", async () => {
     document.body.innerHTML = '<div id="root"></div>';
     const missingTokens = {
@@ -1259,7 +1384,7 @@ describe("popup compact controls", () => {
     expect(document.body.textContent).not.toContain("Fix access");
     expect(document.body.textContent).not.toContain("Graph token is missing.");
     expect(document.body.textContent).not.toContain("Create role bundles from Settings.");
-    expect(document.querySelectorAll(".source-select option")).toHaveLength(0);
+    expect(document.querySelector(".source-tabs")).toBeNull();
     expect(document.querySelector(".refresh-button")?.classList.contains("needs-attention")).toBe(true);
     expect(document.querySelector(".initial-access-arrow")).toBeTruthy();
     expect(document.querySelector(".initial-access-icon")).toBeFalsy();
@@ -1267,7 +1392,7 @@ describe("popup compact controls", () => {
     clickButton("Choose sources");
     await waitFor(() => expect(openedUrls).toEqual(["chrome-extension://quickpim/settings.html#appearance"]));
     clickButton("Load roles");
-    await waitFor(() => expect(document.querySelector<HTMLSelectElement>(".source-select select")?.value).toBe("all"));
+    await waitFor(() => expect(document.querySelector<HTMLButtonElement>('.source-tabs button[aria-pressed="true"]')?.value).toBe("all"));
     recoveryOpen.resolve({
       success: true,
       data: { managedCount: 0, grouped: false, openedTargets: [], reusedTargets: [] }
@@ -1749,7 +1874,7 @@ describe("popup compact controls", () => {
       roleDefinitionId: "admin",
       directoryScopeId: "/",
       activationRequirements: {
-        approval: true
+        isApprovalRequired: true
       }
     };
     const storageData: Record<string, unknown> = {
@@ -1775,7 +1900,7 @@ describe("popup compact controls", () => {
             fetchedAt: Date.now(),
             cacheKey: "graphDirectory:missing",
             errors: [],
-            items: [{ ...eligibleItem, status: "pendingApproval" }]
+            items: [{ ...eligibleItem, status: "pendingApproval", pendingApprovalRequestId: "approval-1" }]
           }
         }
       }
@@ -2123,7 +2248,7 @@ describe("popup compact controls", () => {
     await import("../src/popup/main");
 
     await waitFor(() => expect(document.body.textContent).toContain("Reader"));
-    const tabLabels = [...document.querySelectorAll(".source-select option")].map((button) => button.textContent?.trim());
+    const tabLabels = [...document.querySelectorAll(".source-tabs button[aria-pressed]")].map((button) => button.getAttribute("aria-label"));
     expect(tabLabels).toEqual(["All sources", "Entra Roles", "PIM Groups", "Azure Roles"]);
     expect(document.querySelector(".open-bundles")).toBeTruthy();
   });
@@ -2569,7 +2694,7 @@ describe("popup compact controls", () => {
     await import("../src/popup/main");
 
     await waitFor(() => expect(document.body.textContent).toContain("Reader"));
-    const tabLabels = [...document.querySelectorAll(".source-select option")].map((button) => button.textContent?.trim());
+    const tabLabels = [...document.querySelectorAll(".source-tabs button[aria-pressed]")].map((button) => button.getAttribute("aria-label"));
     expect(tabLabels).toEqual(["All sources", "Entra Roles", "PIM Groups"]);
     expect(document.querySelector(".open-bundles")).toBeTruthy();
   });
@@ -2646,7 +2771,7 @@ describe("popup compact controls", () => {
     await import("../src/popup/main");
 
     await waitFor(() => expect(document.body.textContent).toContain("Enable a role source or bundles to get started"));
-    expect(document.querySelectorAll(".source-select option")).toHaveLength(0);
+    expect(document.querySelector(".source-tabs")).toBeNull();
   });
 
   test("opens the Bundles settings section from the Bundles tab", async () => {
@@ -3070,6 +3195,8 @@ describe("popup compact controls", () => {
     clickButton("Review activation");
     await waitFor(() => expect(document.querySelector(".justification-input-wrapper")).toBeTruthy());
     expect(document.body.textContent).not.toContain("Save justification");
+    expect(document.querySelector(".justification-view-switch")).toBeNull();
+    expect(document.querySelector(".justification-picker-list")).toBeNull();
 
     const saveButton = document.querySelector<HTMLButtonElement>('button[aria-label="Save justification"]');
     expect(saveButton).toBeTruthy();
@@ -3087,9 +3214,12 @@ describe("popup compact controls", () => {
         savedJustifications: ["INC-123 break fix"]
       })
     );
+    await waitFor(() => expect(document.querySelector('#justification-picker-list')?.getAttribute("aria-label")).toBe("Saved justifications"));
+    expect(document.querySelector('.justification-view-switch [aria-selected="true"]')?.textContent).toBe("Saved");
+    expect(document.querySelector(".justification-picker-list button")?.textContent).toBe("INC-123 break fix");
   });
 
-  test("switches between compact justification history and saved views", async () => {
+  test("defaults to directly reusable justification history and switches to saved reasons", async () => {
     document.body.innerHTML = '<div id="root"></div>';
     const eligibleItem: ActivationItem = {
       id: "directoryRole:reader:/",
@@ -3168,13 +3298,17 @@ describe("popup compact controls", () => {
     expect(document.body.textContent).not.toContain("Saved break fix");
     expect(document.body.textContent).not.toContain("Saved audit review");
 
+    const textarea = document.querySelector<HTMLTextAreaElement>(".justification-textarea")!;
+    clickButton("Recent support");
+    await waitFor(() => expect(textarea.value).toBe("Recent support"));
     clickButton("Saved");
     await waitFor(() => expect(document.body.textContent).toContain("Saved audit review"));
+    expect(textarea.value).toBe("Recent support");
     expect(document.querySelector('.justification-view-switch [role="tab"][aria-selected="true"]')?.textContent).toBe("Saved");
     expect(document.querySelector('#justification-picker-list')?.getAttribute("aria-label")).toBe("Saved justifications");
     expect(document.body.textContent).toContain("Saved break fix");
-    expect(document.body.textContent).not.toContain("Recent support");
-    expect(document.body.textContent).not.toContain("Recent cleanup");
+    expect(document.querySelector("#justification-picker-list")?.textContent).not.toContain("Recent support");
+    expect(document.querySelector("#justification-picker-list")?.textContent).not.toContain("Recent cleanup");
     clickButton("Saved audit review");
 
     await waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(".justification-textarea")?.value).toBe("Saved audit review"));
@@ -3452,7 +3586,7 @@ describe("popup compact controls", () => {
         roleDefinitionId: "reader",
         directoryScopeId: "/",
         activationRequirements: {
-          approval: true,
+          isApprovalRequired: true,
           justification: true,
           maxDurationHours: 4,
           ticket: false

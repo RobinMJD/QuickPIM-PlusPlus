@@ -2426,8 +2426,8 @@ function TrackedRequestDetails({
         {extensionDurationHours ? (
           <button className="btn primary" onClick={onExtend} disabled={isExtending}>
             {isExtending
-              ? request.activationRequirements?.approval ? "Requesting approval..." : "Scheduling..."
-              : request.activationRequirements?.approval
+              ? request.activationRequirements?.isApprovalRequired ? "Requesting approval..." : "Scheduling..."
+              : request.activationRequirements?.isApprovalRequired
                 ? `Request ${formatExtensionDuration(extensionDurationHours)} extension`
                 : `Extend ${formatExtensionDuration(extensionDurationHours)}`}
           </button>

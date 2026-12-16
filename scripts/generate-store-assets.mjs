@@ -28,7 +28,7 @@ const SCREENSHOTS = [
     source: "activation",
     eyebrow: "POLICY-AWARE ACTIVATION",
     title: "Review only what the role requires.",
-    description: "QuickPIM++ adapts duration and justification controls to the selected role policy."
+    description: "Check the duration and reuse a recent justification with one click."
   },
   {
     fileName: "screenshot-03-popup-bundles-1280x800.png",
@@ -188,7 +188,7 @@ async function seedDemoState(page) {
       activationRequirements: {
         justification: true,
         ticket: false,
-        approval: Boolean(options.approval),
+        isApprovalRequired: Boolean(options.approval),
         maxDurationHours: options.maxDurationHours || 4
       },
       isPrivileged: Boolean(options.privileged)
@@ -208,7 +208,7 @@ async function seedDemoState(page) {
       activationRequirements: {
         justification: true,
         ticket: false,
-        approval: Boolean(options.approval),
+        isApprovalRequired: Boolean(options.approval),
         maxDurationHours: options.maxDurationHours || 4
       }
     });
@@ -229,7 +229,7 @@ async function seedDemoState(page) {
       activationRequirements: {
         justification: true,
         ticket: false,
-        approval: false,
+        isApprovalRequired: false,
         maxDurationHours: 8
       }
     });
@@ -331,7 +331,10 @@ async function seedDemoState(page) {
         savedJustifications: ["Complete approved application access maintenance."],
         recentJustifications: [
           "Complete approved application access maintenance.",
-          "Investigate the identity service incident."
+          "Investigate the identity service incident.",
+          "Update the application's sign-in settings.",
+          "Review permissions for the finance portal.",
+          "Rotate the reporting service certificate."
         ],
         bundles: [
           {

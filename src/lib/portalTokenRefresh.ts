@@ -1,4 +1,4 @@
-import { buildAccessCapabilityItems, buildTargetCacheKeys } from "./access";
+import { buildAccessCapabilityItems, buildTargetCacheKeys, type AccessCapabilityItem } from "./access";
 import {
   DEFAULT_ACTIVE_CACHE_TTL_MS,
   DEFAULT_ELIGIBLE_CACHE_TTL_MS,
@@ -254,6 +254,20 @@ export function getPortalTokenRecoveryTargets(options: {
     }
     return nonReadyTargets.has(target) && (Boolean(options.force) || staleTargets.has(target));
   });
+}
+
+// A stale source is a reason to check open tabs. Only a known access problem
+// or an expiring token justifies opening a Microsoft page for the user.
+export function needsPortalSignInCheck(capability: AccessCapabilityItem, tokens: TokenStatus, now = Date.now()): boolean {
+  const token = getTargetTokenStatus(tokens, capability.target);
+  if (!token?.hasToken || token.isExpired || capability.status === "needsPortalRefresh") return true;
+  if (capability.status === "limited" && (
+    capability.failureKind === "rejectedToken" || capability.failureKind === "expiredToken"
+    || capability.failureKind === "missingToken" || capability.failureKind === "claimsChallenge"
+    || capability.failureKind === "missingCapability"
+  )) return true;
+  return (typeof token.expiresInMinutes === "number" || Boolean(token.expiresAt))
+    && tokenNeedsRecovery(token, now, PORTAL_TOKEN_RECOVERY_WINDOW_MINUTES);
 }
 
 function getTargetTokenStatus(tokenStatus: TokenStatus, target: AccessSetupTarget): TokenStatusEntry | undefined {

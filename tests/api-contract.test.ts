@@ -112,7 +112,7 @@ describe("Microsoft PIM API contracts", () => {
   });
 
   test("keeps portal-recovery polling serialized and preserves the last known state on transient failures", () => {
-    expect(popup).toContain("readPortalRecoveryStatus(recoveryStatus)");
+    expect(popup).toContain("if (activeRefreshRunId.current === undefined) publishPortalRecoveryStatus(nextStatus)");
     expect(popup).toContain("readPortalRecoveryStatus(progressiveRecoveryStatus)");
     expect(popup).toContain("readPortalRecoveryStatus(portalRecoveryStatusRef.current)");
     expect(popup).not.toContain("setInterval(() => void pollRecovery()");
@@ -122,9 +122,10 @@ describe("Microsoft PIM API contracts", () => {
   });
 
   test("accepts background API verification as portal recovery completion without requiring new token bytes", () => {
-    expect(popup).toContain("recoveryStatusObserved && recoveryStatus.state === \"idle\"");
-    expect(popup).toContain("if (!recovered.recoveryCompleted)");
-    expect(popup).not.toContain("recovered.changedTargets.length !== portalTokenRecoveryTargets.length");
+    expect(popup).toContain("managedTargets.filter((target) => !nextStatus.managedTargets.includes(target))");
+    expect(popup).toContain("if (completed.length) requestAccessRecheck(completed)");
+    expect(popup).not.toContain("waitForManagedPortalRecovery(");
+    expect(background).toContain("closeVerifiedRecoveryTabs(await getTokenStatus(), undefined, [target], journey)");
   });
 
   test("keeps portal recovery owned by the service worker until current-generation API verification", () => {

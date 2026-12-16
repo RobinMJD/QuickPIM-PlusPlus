@@ -106,6 +106,29 @@ describe("portal recovery API verification", () => {
     })).toEqual([]);
   });
 
+  test.each(["eligibleByTarget", "activeByTarget"] as const)(
+    "keeps Entra recovery open when a shared %s read started before the journey but finished during it",
+    (bucket) => {
+      const status = tokenStatus();
+      status.graphTargets!.directoryRole!.capturedAt = JOURNEY_CREATED_AT - 100;
+      const cache = verifiedCache(status, "directoryRole");
+      const groups = verifiedCache(status, "pimGroup");
+      cache.eligibleByTarget!.pimGroup = groups.eligibleByTarget!.pimGroup;
+      cache.activeByTarget!.pimGroup = groups.activeByTarget!.pimGroup;
+      const verified = () => getApiVerifiedPortalRecoveryTargets({
+        tokenStatus: status,
+        cache,
+        targets: ["directoryRole", "pimGroup"],
+        journeyCreatedAt: JOURNEY_CREATED_AT
+      });
+
+      cache[bucket]!.directoryRole!.refreshStartedAt = JOURNEY_CREATED_AT - 1;
+      expect(verified()).toEqual(["pimGroup"]);
+      cache[bucket]!.directoryRole!.refreshStartedAt = JOURNEY_CREATED_AT;
+      expect(verified()).toEqual(["directoryRole", "pimGroup"]);
+    }
+  );
+
   test("rejects stale, partial, or failed endpoint checks", () => {
     const status = tokenStatus();
     const cacheKey = buildTargetCacheKeys(status, ["directoryRole"])["directoryRole"]!;

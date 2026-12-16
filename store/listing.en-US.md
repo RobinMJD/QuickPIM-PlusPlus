@@ -27,7 +27,7 @@ Highlights:
 
 - One searchable list with distinct icons for Microsoft Entra roles, PIM groups and Azure resource roles.
 - Friendly names for roles, groups, subscriptions, administrative units, devices, and scopes when available.
-- Favorites, aliases, search, sorting, saved justifications, and recent reason history.
+- Favorites, aliases, search, sorting and one-click reuse of recent justifications from History.
 - Activation bundles that skip already-active items and validate requirements before submission.
 - Policy-aware duration choices plus clear approval, justification, ticket, and active-until details.
 - Requests continue in the background while you close the popup or start unrelated work. Select View requests to see each item, scope, submitted parameters, approval state, and result.
@@ -45,7 +45,7 @@ Getting started:
 1. Use a work or school account in a Microsoft Entra tenant licensed for Privileged Identity Management (PIM). Your administrator must already have assigned the account eligible access to at least one supported role or PIM group. A personal Microsoft account or a permanent active assignment without eligibility is not sufficient for activation.
 2. Sign in to https://entra.microsoft.com/ in the same browser profile as QuickPIM++. Confirm that your eligible assignment appears in the portal's PIM My roles page.
 3. Choose Load roles. If Microsoft asks you to sign in or choose a tenant, complete the prompt. For missing sources, use Settings > Access > Open missing portal pages and select Recheck now.
-4. Search across All sources and select the eligible role with the correct scope. Choose Review activation. Check your account and duration, then enter any required justification or ticket. Activate 1 item submits a real PIM request.
+4. In the **All** tab, search for the eligible role and check its scope. Choose Review activation. Check your account and duration, then enter any required justification or ticket. Activate 1 item submits a real PIM request.
 5. Use Pending to see scheduled and pending requests. Check one request with the refresh icon on its row. Open Settings > Activity for its timeline. A scheduled start triggers a check for active access.
 
 PIM Groups and Azure Roles follow the same pattern but need their own eligible assignments. Without the corresponding access, a source may be empty or hidden. Choose sources in Settings > Appearance. Settings and appearance can be explored without tenant access, but the extension has no sample roles or built-in demo account. QuickPIM++ cannot create eligibility or bypass Microsoft licensing, MFA, approval, or role policies.

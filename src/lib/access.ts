@@ -72,10 +72,13 @@ export function classifyAccessFailure(error: string | undefined): AccessFailureK
   if (text.includes("missing permission") || text.includes("permissionscopenotgranted") || text.includes("missing activation scope") || text.includes("limited in the captured portal token")) {
     return "missingCapability";
   }
-  if (text.includes("mfa challenge") || text.includes("additional sign-in") || text.includes("claims")) {
+  if (text.includes("mfa challenge") || text.includes("additional sign-in") || text.includes("claims") || text.includes("interaction_required")) {
     return "claimsChallenge";
   }
-  if (text.includes("forbidden") || text.includes(" 403") || text === "403") {
+  if (/\b(?:http\s+401|invalidauthenticationtoken|invalid_token)\b/.test(text) || text === "401") {
+    return "rejectedToken";
+  }
+  if (text.includes("forbidden") || /\bhttp\s+403\b/.test(text) || text === "403") {
     return "forbidden";
   }
   if (text.includes("failed to fetch") || text.includes("network") || text.includes("timed out")) {
@@ -280,7 +283,7 @@ function buildAccessCapabilityItem(
     .filter((diagnostic): diagnostic is AccessDiagnostic => Boolean(
       diagnostic
       && !diagnostic.success
-      && isPermissionOrAuthFailure(diagnostic.error)
+      && isPermissionOrAuthFailure(diagnostic)
     ))
     .sort((left, right) => right.checkedAt.localeCompare(left.checkedAt))[0];
   const latestCoreSuccess = latestEligibleDiagnostic?.success
@@ -307,9 +310,10 @@ function buildAccessCapabilityItem(
       label: TARGET_LABELS[target],
       status: "limited",
       detail: missingActivationScopeDetail.detail,
+      ...diagnosticMetadata,
+      failureKind: "missingCapability",
       lastError: missingActivationScopeDetail.lastError,
-      recommendedAction: getRecommendedAction(target, "missingCapability"),
-      ...diagnosticMetadata
+      recommendedAction: getRecommendedAction(target, "missingCapability")
     };
   }
 
@@ -321,12 +325,7 @@ function buildAccessCapabilityItem(
       detail: hasLoadedItems
         ? "Cached data is available, but the latest Microsoft API check was blocked."
         : "The portal token was captured, but this feature is still blocked by Microsoft API access.",
-      lastError: latestBlockedCoreDiagnostic.error,
-      recommendedAction: getRecommendedAction(
-        target,
-        latestBlockedCoreDiagnostic.failureKind || classifyAccessFailure(latestBlockedCoreDiagnostic.error)
-      ),
-      ...diagnosticMetadata
+      ...getCapabilityDiagnosticMetadata(target, { ...summary, lastFailure: latestBlockedCoreDiagnostic })
     };
   }
 
@@ -379,7 +378,7 @@ function getCapabilityDiagnosticMetadata(
   target: AccessSetupTarget,
   summary: ReturnType<typeof summarizeAccessDiagnostics>
 ): Pick<AccessCapabilityItem, "lastSuccessAt" | "lastSuccessOperation" | "lastFailureAt" | "lastFailureOperation" | "lastFailureEndpoint" | "failureKind" | "recommendedAction" | "lastError"> {
-  const failureKind = summary.lastFailure?.failureKind || classifyAccessFailure(summary.lastFailure?.error);
+  const failureKind = summary.lastFailure ? diagnosticFailureKind(summary.lastFailure) : "unknown";
   return {
     ...(summary.lastSuccess ? {
       lastSuccessAt: summary.lastSuccess.checkedAt,
@@ -400,7 +399,7 @@ function getRecommendedAction(target: AccessSetupTarget, failureKind: AccessFail
   if (failureKind === "claimsChallenge") {
     return "Open the matching Microsoft portal page, complete the prompt, then retry.";
   }
-  if (failureKind === "missingToken" || failureKind === "expiredToken") {
+  if (failureKind === "missingToken" || failureKind === "expiredToken" || failureKind === "rejectedToken") {
     return "Open the matching portal page so QuickPIM++ can capture a fresh token.";
   }
   if (target === "pimGroup") {
@@ -458,10 +457,14 @@ function getCurrentTargetEntries(
   );
 }
 
-function isPermissionOrAuthFailure(error: string | undefined): boolean {
-  if (!error) {
-    return false;
-  }
+function diagnosticFailureKind(diagnostic: AccessDiagnostic): AccessFailureKind {
+  return diagnostic.failureKind && diagnostic.failureKind !== "unknown"
+    ? diagnostic.failureKind : classifyAccessFailure(diagnostic.error);
+}
 
-  return /403|forbidden|authorization failed|permissionscope|missing permission|does not have authorization/i.test(error);
+function isPermissionOrAuthFailure(diagnostic: AccessDiagnostic): boolean {
+  const kind = diagnosticFailureKind(diagnostic);
+  return kind === "rejectedToken" || kind === "expiredToken" || kind === "claimsChallenge" || kind === "missingToken"
+    || kind === "forbidden" || kind === "missingCapability"
+    || /forbidden|authorization failed|permissionscope|missing permission|does not have authorization/i.test(diagnostic.error || "");
 }

@@ -90,7 +90,7 @@ async function release(approval = false, confirm = true) {
   }, { approval, confirm });
 }
 async function submitFromUI(page: Page, name: string) {
-  await page.getByLabel("Filter by source").selectOption("pimGroup");
+  await page.getByRole("button", { name: "PIM Groups", exact: true }).click();
   await page.locator(".role-row").filter({ hasText: name }).locator('input[type="checkbox"]').check();
   await page.getByRole("button", { name: /^Review (de)?activation$/ }).click();
   await page.getByRole("button", { name: "Activate 1 item", exact: true }).click();
@@ -136,7 +136,7 @@ test("popup closure preserves a running activation, its parameters, and a separa
 
 test("closing immediately after Activate still hands off exactly once", async () => {
   const page = await popup();
-  await page.getByLabel("Filter by source").selectOption("pimGroup");
+  await page.getByRole("button", { name: "PIM Groups", exact: true }).click();
   await page.locator(".role-row").filter({ hasText: items[0].displayName }).locator('input[type="checkbox"]').check();
   await page.getByRole("button", { name: /^Review (de)?activation$/ }).click();
   await page.getByRole("button", { name: "Activate 1 item", exact: true }).click({ noWaitAfter: true });
@@ -203,7 +203,7 @@ test("review: disable accepts an empty optional note despite required activation
     await chrome.storage.local.set(data);
   }, active);
   const page = await popup();
-  await page.getByLabel("Filter by source").selectOption("pimGroup");
+  await page.getByRole("button", { name: "PIM Groups", exact: true }).click();
   await page.locator(".role-row").filter({ hasText: items[0].displayName }).locator('input[type="checkbox"]').check();
   await page.getByRole("button", { name: /^Review (de)?activation$/ }).click();
   await expect(page.getByLabel("Optional note")).toHaveValue("");
@@ -540,7 +540,7 @@ for (const darkMode of [false, true]) {
     const page = await popup();
     const syncReminder = page.getByRole("button", { name: "Do not remind me", exact: true });
     if (await syncReminder.isVisible()) await syncReminder.click();
-    await page.getByLabel("Filter by source").selectOption("pimGroup");
+    await page.getByRole("button", { name: "PIM Groups", exact: true }).click();
     await start(page, [items[0]]);
     await expect(page.getByRole("region", { name: "Requests", exact: true })).toContainText("1 request in progress");
     await expect(page.getByRole("progressbar", { name: "Request progress", exact: true })).toBeInViewport({ ratio: 1 });
@@ -741,7 +741,7 @@ test("audit: request details, queued disable retries and banners keep footer con
   await expect(page.getByRole("button", { name: "Settings", exact: true })).toBeInViewport({ ratio: 1 });
   expect(await page.evaluate(() => document.documentElement.scrollHeight <= innerHeight)).toBe(true);
   await page.screenshot({ path: info.outputPath("stacked-notices.png") });
-  await page.getByLabel("Filter by source").selectOption("pimGroup");
+  await page.getByRole("button", { name: "PIM Groups", exact: true }).click();
   await page.locator(".role-row").filter({ hasText: items[1].displayName }).locator('input[type="checkbox"]').check();
   await page.getByRole("button", { name: /^Review (de)?activation$/ }).click();
   await expect(page.getByRole("button", { name: "Activate 1 item", exact: true })).toBeInViewport({ ratio: 1 });
@@ -806,7 +806,7 @@ test("regression: accepted activation keeps its role pending while active assign
 
 test("regression: expanded progress keeps readable height with larger text and a new request form", async ({}, info) => {
   const page = await popup(); await start(page, [items[0]]);
-  await page.getByLabel("Filter by source").selectOption("pimGroup");
+  await page.getByRole("button", { name: "PIM Groups", exact: true }).click();
   await page.locator(".role-row").filter({ hasText: items[1].displayName }).locator('input[type="checkbox"]').check();
   await page.getByRole("button", { name: /^Review (de)?activation$/ }).click();
   await writeFile(path.join(extensionPath, "larger-text.css"), ".request-activity { font-size: 32px; } .request-activity-heading .btn { font-size: 24px; }");
@@ -843,7 +843,7 @@ test("regression: active assignment clears stale approval, unlocks disable and s
   await expect(row().locator(".remaining-activation-time")).toBeVisible();
   await page.screenshot({ path: info.outputPath("approved-group-active.png") });
   await page.close(); page = await popup();
-  await page.getByLabel("Filter by source").selectOption("pimGroup");
+  await page.getByRole("button", { name: "PIM Groups", exact: true }).click();
   await expect(row()).toContainText("PIM active");
   await expect(page.getByRole("region", { name: "Requests", exact: true })).toHaveCount(0, { timeout: 13_000 });
   await row().locator('input[type="checkbox"]').check();
@@ -866,7 +866,7 @@ test("regression: background polling confirms approval from an assignment while 
   const tracked = await worker.evaluate(async () => (await chrome.storage.local.get("quickPimRequests.v1"))["quickPimRequests.v1"].requests);
   expect(tracked[0]).toMatchObject({ status: "active", targetScheduleId: "schedule-group-a" });
   await settings.close(); page = await popup();
-  await page.getByLabel("Filter by source").selectOption("pimGroup");
+  await page.getByRole("button", { name: "PIM Groups", exact: true }).click();
   await page.locator(".refresh-button").click();
   await expect(page.locator(".role-row").filter({ hasText: items[0].displayName })).toContainText("PIM active");
   expect((await evidence()).harness.writes).toHaveLength(1);
@@ -874,7 +874,7 @@ test("regression: background polling confirms approval from an assignment while 
 
 test("refreshes one approval from its row without refreshing the popup or other requests", async ({}, info) => {
   const page = await popup();
-  await page.getByLabel("Filter by source").selectOption("pimGroup");
+  await page.getByRole("button", { name: "PIM Groups", exact: true }).click();
   expect((await start(page, items.slice(0, 2))).success).toBe(true);
   await release(true);
 
@@ -936,7 +936,7 @@ test("a future grant from Entra stays scheduled after reopening and reflects a p
   let page = await popup();
   await expect(page).toHaveTitle("QuickPIM++");
   await expect(page).toHaveURL(`chrome-extension://${extensionId}/popup.html`);
-  await page.getByLabel("Filter by source").selectOption("pimGroup");
+  await page.getByRole("button", { name: "PIM Groups", exact: true }).click();
   const row = () => page.locator(".role-row").filter({ hasText: items[0].displayName });
   await expect(row().locator(".status-badge")).toHaveText("Scheduled");
   await expect(row().locator(".scheduled-start-time")).toHaveText(`Starts ${formatLocalDateTime(start)}`);
@@ -948,7 +948,7 @@ test("a future grant from Entra stays scheduled after reopening and reflects a p
   if (await reminder.isVisible()) await reminder.click();
   await page.close();
   page = await popup();
-  await page.getByLabel("Filter by source").selectOption("pimGroup");
+  await page.getByRole("button", { name: "PIM Groups", exact: true }).click();
   await expect(row().locator(".scheduled-start-time")).toHaveAttribute("datetime", start);
   await expect(row().locator(".scheduled-start-time")).toBeInViewport({ ratio: 1 });
   await expect(page.locator(".role-row").filter({ hasText: items[1].displayName })).toContainText("Awaiting approval");
@@ -992,7 +992,7 @@ test("a future Entra grant only marks its own administrative unit and respects t
     });
   }, start);
   const page = await popup();
-  await page.getByLabel("Filter by source").selectOption("directoryRole");
+  await page.getByRole("button", { name: "Entra Roles", exact: true }).click();
   const row = page.locator(".role-row").filter({ hasText: "Restricted unit A" });
   await expect(row.locator(".status-badge")).toHaveText("Scheduled");
   await expect(row.locator(".scheduled-start-time")).toHaveText(`Starts ${formatLocalDateTime(start)}`);
@@ -1020,7 +1020,7 @@ test("reopening after a scheduled start rechecks fresh cached data before enabli
     });
   });
   const page = await popup();
-  await page.getByLabel("Filter by source").selectOption("pimGroup");
+  await page.getByRole("button", { name: "PIM Groups", exact: true }).click();
   const row = page.locator(".role-row").filter({ hasText: items[0].displayName });
   await expect(row.locator(".status-badge")).toHaveText("PIM active");
   await expect(row.getByRole("checkbox")).toBeEnabled();
@@ -1041,7 +1041,7 @@ test("a delayed assignment stays non-actionable until a scoped check confirms ac
     });
   });
   const page = await popup();
-  await page.getByLabel("Filter by source").selectOption("pimGroup");
+  await page.getByRole("button", { name: "PIM Groups", exact: true }).click();
   const row = page.locator(".role-row").filter({ hasText: items[0].displayName });
   await expect(row.locator(".status-badge")).toHaveText("Confirming activation");
   await expect(row.getByRole("checkbox")).toHaveCount(0);
@@ -1066,7 +1066,7 @@ test("a delayed assignment stays non-actionable until a scoped check confirms ac
 
 test("approval becomes scheduled and only becomes active when the matching instance starts", async () => {
   const page = await popup();
-  await page.getByLabel("Filter by source").selectOption("pimGroup");
+  await page.getByRole("button", { name: "PIM Groups", exact: true }).click();
   await worker.evaluate(async () => {
     const { requestTestHarness: harness } = await chrome.storage.local.get("requestTestHarness");
     await chrome.storage.local.set({ requestTestHarness: { ...harness, portalApprovalStatus: "PendingApproval" } });
@@ -1099,7 +1099,7 @@ test("approval becomes scheduled and only becomes active when the matching insta
 
 test("checks and retries a portal-discovered approval without removing another pending row", async () => {
   const page = await popup();
-  await page.getByLabel("Filter by source").selectOption("pimGroup");
+  await page.getByRole("button", { name: "PIM Groups", exact: true }).click();
   await worker.evaluate(async () => {
     const { requestTestHarness: harness } = await chrome.storage.local.get("requestTestHarness");
     await chrome.storage.local.set({ requestTestHarness: { ...harness, portalApprovalStatus: "PendingApproval", approvalCheck: { requestId: "portal-0", fail: true, reads: [] } } });
@@ -1150,7 +1150,7 @@ for (const [type, itemIndex] of [["directoryRole", 2], ["azureRole", 3]] as cons
       });
     }, pending);
     const page = await popup();
-    await page.getByLabel("Filter by source").selectOption(type);
+    await page.getByRole("button", { name: type === "directoryRole" ? "Entra Roles" : "Azure Roles", exact: true }).click();
     const row = page.locator(".role-row").filter({ hasText: item.displayName });
     const check = row.getByRole("button", { name: /Refresh approval status/ });
     await expect(check).toBeVisible();
@@ -1223,6 +1223,168 @@ test("regression: finishing one request does not stop another request spinner or
   expect((await evidence()).harness.writes).toHaveLength(2);
 });
 
+test("source tabs, sorting and both filters fit the popup and keep the selection across sources", async () => {
+  const page = await popup();
+  const sources = page.getByRole("group", { name: "Filter by source" });
+  await expect(sources.getByRole("button")).toHaveCount(5);
+  await expect(sources.getByRole("button", { name: "Bundles" })).toBeInViewport({ ratio: 1 });
+  await expect(page.locator(".access-count")).toHaveText("4 eligible items");
+  await expect(page.locator(".role-row").first().locator(".favorite-button")).toHaveCSS("opacity", "1");
+  await page.locator(".sort-menu > summary").click();
+  await page.getByRole("menuitemradio", { name: "Activation count" }).click();
+  for (const selector of [".source-tabs", ".access-filters", ".access-list"]) {
+    expect(await page.locator(selector).evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  }
+  await sources.getByRole("button", { name: "PIM Groups" }).click();
+  await expect(page.locator(".access-count")).toHaveText("2 items shown");
+  await page.getByRole("checkbox", { name: /Select Application Support/ }).check();
+  await sources.getByRole("button", { name: "Entra Roles" }).click();
+  await expect(page.locator(".role-row")).toHaveCount(1);
+  await page.getByRole("checkbox", { name: /Select Groups Administrator/ }).check();
+  await sources.getByRole("button", { name: "All sources" }).click();
+  await expect(page.locator(".role-row.selected")).toHaveCount(2);
+  await expect(page.locator(".selection-footer")).toBeInViewport({ ratio: 1 });
+  expect((await evidence()).harness.writes).toHaveLength(0);
+});
+
+test("review: only the two groups with confirmed approval show badges in a six-item selection", async () => {
+  items[1] = { ...items[1], type: "pimGroup", id: "pimGroup:group-b:member", groupId: "group-b",
+    accessId: "member", scopeLabel: "Member", displayName: "Device Support", sourceName: "Device Support" };
+  items[2] = { ...items[2], type: "directoryRole", id: "directoryRole:role-a:/", roleDefinitionId: "role-a",
+    directoryScopeId: "/", displayName: "Application Administrator", sourceName: "Application Administrator", scopeLabel: "Tenant" };
+  items.push(
+    { ...items[2], type: "directoryRole", id: "directoryRole:role-b:/", roleDefinitionId: "role-b", directoryScopeId: "/",
+      displayName: "Authentication Administrator", sourceName: "Authentication Administrator", scopeLabel: "Tenant" },
+    { ...items[3], type: "azureRole", id: "azureRole:role-a:/subscriptions/sub-b", scope: "/subscriptions/sub-b",
+      roleDefinitionId: "/subscriptions/sub-b/providers/Microsoft.Authorization/roleDefinitions/role-a", scopeLabel: "Subscription B" }
+  );
+  await worker.evaluate(async () => {
+    const { requestTestHarness } = await chrome.storage.local.get("requestTestHarness");
+    await chrome.storage.local.set({ requestTestHarness: { ...requestTestHarness, reviewPolicies: true } });
+  });
+  const initial = await popup();
+  const response = await initial.evaluate((items) => chrome.runtime.sendMessage({ action: "enrichActivationPolicies", items }), items);
+  expect(response.success, response.error).toBe(true);
+  await initial.close();
+  items = response.data;
+  for (const item of items) {
+    expect(item.activationRequirements?.isApprovalRequired).toBe(item.type === "pimGroup");
+  }
+  await seed();
+  const page = await popup();
+  for (const item of items) {
+    await page.locator(".role-row").filter({ hasText: item.displayName }).filter({ hasText: item.scopeLabel })
+      .getByRole("checkbox").check();
+  }
+  await page.getByRole("button", { name: "Review activation" }).click();
+  const rows = page.locator(".review-target");
+  await expect(rows).toHaveCount(6);
+  await expect(rows.first()).toBeInViewport({ ratio: 1 });
+  await expect(rows.last()).toBeInViewport({ ratio: 1 });
+  for (const item of items) {
+    const row = rows.filter({ hasText: item.displayName }).filter({ hasText: item.scopeLabel });
+    await expect(row).toHaveCount(1);
+    const badge = row.getByText("Approval required", { exact: true });
+    if (item.type === "pimGroup") await expect(badge).toBeVisible();
+    else await expect(badge).toHaveCount(0);
+  }
+  expect((await evidence()).harness.writes).toEqual([]);
+});
+
+test("review: six long selections leave the justification and a recent reason in view", async () => {
+  for (const suffix of ["operations", "archive"]) {
+    const resource = `rg-production-identity-monitoring-west-europe-${suffix}`;
+    const scope = `/subscriptions/sub-a/resourceGroups/${resource}`;
+    items.push({ ...items[3], type: "azureRole", id: `azureRole:role-a:${scope}`, scope,
+      roleDefinitionId: "/subscriptions/sub-a/providers/Microsoft.Authorization/roleDefinitions/role-a",
+      scopeLabel: `Production Security Services / ${resource}` });
+  }
+  for (const item of items.filter(item => item.type === "pimGroup")) {
+    item.sourceName = item.displayName = `Corporate_Identity_Management_Production_Administrators_${item.groupId}`;
+    item.activationRequirements = { justification: true, isApprovalRequired: true };
+  }
+  await seed();
+  await worker.evaluate(async reason => {
+    const key = "quickPimSettings.v1";
+    const settings = (await chrome.storage.local.get(key))[key];
+    await chrome.storage.local.set({ [key]: { ...settings, recentJustifications: [reason, "Review security settings"] } });
+  }, reason);
+  const page = await popup();
+  for (const item of items) {
+    await page.locator(".role-row").filter({ hasText: item.displayName }).filter({ hasText: item.scopeLabel })
+      .getByRole("checkbox").check();
+  }
+  await page.getByRole("button", { name: "Review activation" }).click();
+  const field = page.locator(".justification-textarea");
+  const recent = page.getByRole("tabpanel", { name: "Justification history" }).getByRole("button", { name: reason });
+  const activate = page.getByRole("button", { name: "Activate 6 items" });
+  // Assert before clicking or scrolling so automatic browser scrolling cannot hide a layout regression.
+  await expect(field).toBeInViewport({ ratio: 1 });
+  await expect(recent).toBeInViewport({ ratio: 1 });
+  await expect(activate).toBeInViewport({ ratio: 1 });
+  const form = page.locator(".activation-review-scroll");
+  expect(await form.evaluate(el => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(1);
+  await recent.click();
+  await expect(field).toHaveValue(reason);
+  await expect(activate).toBeEnabled();
+  const rows = page.locator(".review-target");
+  await expect(rows).toHaveCount(6);
+  await expect(rows.getByText("Approval required", { exact: true })).toHaveCount(2);
+  for (const item of items) {
+    const row = rows.filter({ hasText: item.displayName }).filter({ hasText: item.scopeLabel });
+    await row.scrollIntoViewIfNeeded();
+    await expect(row.getByRole("button", { name: /^Remove / })).toBeInViewport({ ratio: 1 });
+    expect(await row.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  }
+  await expect(page.getByRole("heading", { name: "Selected access (6)" })).toBeInViewport({ ratio: 1 });
+  expect(await form.evaluate(el => el.scrollTop)).toBe(0);
+  await rows.last().getByRole("button", { name: /^Remove / }).click();
+  await expect(page.getByRole("button", { name: "Activate 5 items" })).toBeInViewport({ ratio: 1 });
+  await expect(field).toHaveValue(reason);
+  expect((await evidence()).harness.writes).toEqual([]);
+});
+
+test("a processing row does not borrow a scheduled request ID for approval", async () => {
+  const now = Date.now();
+  const scheduled = createTrackedPimRequest({
+    item: items[0], tenantId: tenant, action: "activate", requestId: "future-activation",
+    payload: { status: "Granted", scheduleInfo: {
+      startDateTime: new Date(now + 600_000).toISOString(), expiration: { type: "afterDuration", duration: "PT1H" }
+    } },
+    requestedAt: new Date(now).toISOString(), now
+  })!;
+  expect(scheduled.status).toBe("scheduled");
+  await worker.evaluate(async (scheduled) => {
+    const cache = (await chrome.storage.local.get("quickPimDataCache.v1"))["quickPimDataCache.v1"];
+    cache.activeByTarget.pimGroup.items = [{ ...cache.eligibleByTarget.pimGroup.items[0], status: "pendingApproval" }];
+    await chrome.storage.local.set({
+      "quickPimDataCache.v1": cache,
+      "quickPimRequests.v1": { version: 1, requests: [scheduled] }
+    });
+  }, scheduled);
+  const page = await popup();
+  const row = page.locator(".role-row").filter({ hasText: items[0].displayName });
+  await expect(row).toContainText("Request pending");
+  await expect(row.getByRole("checkbox")).toHaveCount(0);
+  await expect(row.getByRole("button", { name: /Refresh approval/ })).toHaveCount(0);
+  expect((await evidence()).harness.writes).toEqual([]);
+});
+
+test("review: a legacy cached approval flag alone does not confirm approval", async () => {
+  const legacyRequirements = { approval: true, justification: true, maxDurationHours: 1 };
+  items[0].activationRequirements = legacyRequirements;
+  await seed();
+  const page = await popup();
+  await page.getByRole("checkbox", { name: /Select Application Support/ }).check();
+  await page.getByRole("button", { name: "Review activation" }).click();
+  const row = page.locator(".review-target");
+  await expect(row).toContainText("Application Support");
+  await expect(row.getByText("Approval required", { exact: true })).toHaveCount(0);
+  await expect(page.locator(".justification-textarea")).toBeVisible();
+  await expect(page.locator(".duration-choices [aria-pressed=true]")).toHaveText("1 hour");
+  expect((await evidence()).harness.writes).toEqual([]);
+});
+
 test("workspace reviews the original names and exact scopes across sources and restores the draft", async () => {
   await worker.evaluate(async () => {
     const data = await chrome.storage.local.get(["quickPimDataCache.v1", "quickPimSettings.v1"]);
@@ -1240,7 +1402,7 @@ test("workspace reviews the original names and exact scopes across sources and r
     });
   });
   let page = await popup();
-  await expect(page.getByLabel("Filter by source")).toHaveValue("all");
+  await expect(page.getByRole("button", { name: "All sources" })).toHaveAttribute("aria-pressed", "true");
   for (const [type, icon] of [["directoryRole", "shield-user"], ["pimGroup", "users-round"], ["azureRole", "cloud"]]) {
     const symbol = page.locator(`.role-meta .access-icon-${type}`).first();
     await expect(symbol).toBeVisible();
@@ -1383,6 +1545,20 @@ function installOfflineMicrosoft() {
     }
     if (["graph.microsoft.com", "management.azure.com"].includes(url.hostname)) {
       let harness = (await chrome.storage.local.get("requestTestHarness")).requestTestHarness;
+      if (harness?.reviewPolicies && url.pathname.endsWith("/roleManagementPolicyAssignments")) {
+        // Self-activation can retain a configured mode and stages even when approval is disabled.
+        const rule = (isApprovalRequired: boolean) => ({
+          id: "Approval_EndUser_Assignment", target: { caller: "EndUser", level: "Assignment" },
+          setting: { isApprovalRequired, approvalMode: "SingleStage", approvalStages: [{}] }
+        });
+        if (url.hostname === "management.azure.com") {
+          return json({ value: [{ properties: { roleDefinitionId: "role-a", effectiveRules: [rule(false)] } }] });
+        }
+        const group = url.searchParams.get("$filter")?.includes("scopeType eq 'Group'");
+        return json({ value: (group ? ["member", "owner"] : ["role-a", "role-b"]).map((roleDefinitionId) => ({
+          roleDefinitionId, policy: { rules: [rule(roleDefinitionId === "member")] }
+        })) });
+      }
       const policy = harness?.recoveryPolicy;
       if (policy && url.pathname === "/beta/policies/roleManagementPolicyAssignments"
         && url.searchParams.get("$filter") === `scopeId eq '${policy.groupId}' and scopeType eq 'Group'`) {

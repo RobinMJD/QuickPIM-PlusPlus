@@ -37,18 +37,23 @@ describe("popup access messages", () => {
     expect(errors).toEqual(["Service temporarily unavailable"]);
   });
 
-  test("routes missing-token and interactive-auth errors to access recovery", () => {
+  test("routes missing, rejected and interactive sign-in errors to access recovery", () => {
     const errors = filterLoadErrorsForAccessState(
       [
         "Graph token is missing.",
+        "HTTP 401 · Access denied.",
+        "HTTP 403 · Access denied.",
+        "InvalidAuthenticationToken",
+        "invalid_token",
         "Additional sign-in is required by a claims challenge.",
-        "Network unavailable"
+        "Network unavailable",
+        "Request timed out after 401 ms"
       ],
       [
         { target: "directoryRole", label: "Entra Roles", status: "needsPortalRefresh", detail: "Open portal." }
       ]
     );
 
-    expect(errors).toEqual(["Network unavailable"]);
+    expect(errors).toEqual(["Network unavailable", "Request timed out after 401 ms"]);
   });
 });

@@ -1,6 +1,12 @@
 # QuickPIM++ Security Review
 
-Reviewed for v2.20.0.
+Reviewed for v2.20.1.
+
+## v2.20.1 Session refresh and approval checks
+
+When Microsoft renews a session, QuickPIM++ discards responses tied to the previous credentials and rechecks the affected sources. Each source must pass both eligibility and active assignment checks for the current session before its recovery tabs can close. The new retry path only reads data and cannot resubmit a PIM request.
+
+The approval label requires an explicit policy match for the selected role or group relationship. Microsoft still enforces the applicable policy at submission. This update adds no permissions or dependencies.
 
 ## v2.20.0 Access and request isolation
 

@@ -1,5 +1,5 @@
 import { AccessIcon } from "../components/AccessIcon";
-import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "../styles.css";
 import "./popup.css";
@@ -20,9 +20,11 @@ import { DEACTIVATION_RETRY_KEY, DEACTIVATION_RETRY_NOTICE_MS, loadDeactivationR
 import {
   buildAccessCapabilityItems,
   buildTokenCacheKey,
+  buildTargetCacheKey,
   buildTargetCacheKeys,
   classifyAccessFailure,
   getAccessSetupTargets,
+  hasRequiredPortalToken,
   isTargetCacheKeyForCurrentIdentity,
   type AccessCapabilityItem
 } from "../lib/access";
@@ -32,6 +34,7 @@ import {
   attachKnownTenantIdentities,
   buildActivationItemLookup,
   filterAssignedActiveItems,
+  formatActivationItemStatusLabel,
   formatLoadMessages,
   getActivationRequirements,
   getActivatableItems,
@@ -40,6 +43,7 @@ import {
   getBundlePreflight,
   getDurationOptions,
   getRowActionState,
+  requiresActivationApproval,
   mergeEligibleWithActive,
   getPortalUrlForTab,
   getPopupAccessSourceStatuses,
@@ -77,7 +81,7 @@ import {
   saveReferenceData
 } from "../lib/referenceData";
 import { MAX_USER_JUSTIFICATION_LENGTH, getGenericJustificationWarning } from "../lib/justifications";
-import { getPortalTokenRecoveryTargets } from "../lib/portalTokenRefresh";
+import { getPortalTokenRecoveryTargets, needsPortalSignInCheck } from "../lib/portalTokenRefresh";
 import {
   getPortalRecoveryTokenSignature,
   hasPortalRecoveryTokenChanged,
@@ -202,8 +206,7 @@ const REFRESH_SAVE_STEP: ProgressStepDefinition = {
 const TOKEN_STATUS_TIMEOUT_MS = 8_000;
 const TOKEN_STATUS_ATTEMPT_TIMEOUT_MS = TOKEN_STATUS_TIMEOUT_MS / 2;
 const PORTAL_TOKEN_REFRESH_TIMEOUT_MS = 17_000;
-const PORTAL_RECOVERY_WAIT_TIMEOUT_MS = 15_000;
-const PORTAL_RECOVERY_POLL_INTERVAL_MS = 750;
+const MANUAL_PORTAL_SCAN_TIMEOUT_MS = 1_500;
 const PORTAL_RECOVERY_BACKGROUND_POLL_INTERVAL_MS = 1_000;
 const ACTIVATION_SNAPSHOT_TIMEOUT_MS = 25_000;
 
@@ -248,13 +251,15 @@ async function readTokenStatusWithRetry(fallback?: TokenStatus | null): Promise<
   let lastError: unknown;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      return await sendMessage<TokenStatus>(
+      const status = await sendMessage<TokenStatus>(
         { action: "getTokenStatus" },
         {
           timeoutMs: TOKEN_STATUS_ATTEMPT_TIMEOUT_MS,
           timeoutMessage: "Token status check timed out. Cached role data remains available."
         }
       );
+      if (!isTokenStatus(status)) throw new Error("Microsoft access status was unavailable.");
+      return status;
     } catch (error) {
       lastError = error;
       if (attempt === 0) {
@@ -266,69 +271,6 @@ async function readTokenStatusWithRetry(fallback?: TokenStatus | null): Promise<
     return refreshTokenStatusFreshness(fallback);
   }
   throw lastError;
-}
-
-async function waitForManagedPortalRecovery(
-  targets: AccessSetupTarget[],
-  baselineTokens: TokenStatus,
-  isCurrentRun: () => boolean
-): Promise<{
-  tokens: TokenStatus;
-  changedTargets: AccessSetupTarget[];
-  recoveryStatus: PortalRecoveryStatus;
-  recoveryCompleted: boolean;
-}> {
-  const baselineSignatures = Object.fromEntries(
-    targets.map((target) => [target, getPortalRecoveryTokenSignature(baselineTokens, target)])
-  ) as Partial<Record<AccessSetupTarget, string>>;
-  let latestTokens = baselineTokens;
-  let changedTargets: AccessSetupTarget[] = [];
-  let recoveryStatus = emptyPortalRecoveryStatus();
-  let recoveryStatusObserved = false;
-  const deadline = Date.now() + PORTAL_RECOVERY_WAIT_TIMEOUT_MS;
-
-  while (isCurrentRun() && Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, PORTAL_RECOVERY_POLL_INTERVAL_MS));
-    try {
-      const [nextTokens, nextRecoveryStatus] = await Promise.all([
-        sendMessage<TokenStatus>(
-          { action: "getTokenStatus" },
-          { timeoutMs: 2_500, timeoutMessage: "Waiting for Microsoft portal access timed out." }
-        ),
-        readPortalRecoveryStatus(recoveryStatus)
-      ]);
-      latestTokens = nextTokens;
-      recoveryStatus = nextRecoveryStatus;
-      recoveryStatusObserved = true;
-    } catch {
-      continue;
-    }
-    changedTargets = targets.filter((target) =>
-      hasPortalRecoveryTokenChanged(target, baselineSignatures[target], latestTokens)
-    );
-    if (
-      changedTargets.length === targets.length
-      || (recoveryStatusObserved && recoveryStatus.state === "idle")
-    ) {
-      break;
-    }
-    if (recoveryStatus.state === "interactionRequired") {
-      break;
-    }
-  }
-
-  if (changedTargets.length !== targets.length && recoveryStatus.state !== "interactionRequired") {
-    const finalRecoveryStatus = await readPortalRecoveryStatus(recoveryStatus);
-    recoveryStatusObserved ||= finalRecoveryStatus !== recoveryStatus;
-    recoveryStatus = finalRecoveryStatus;
-  }
-  return {
-    tokens: latestTokens,
-    changedTargets,
-    recoveryStatus,
-    recoveryCompleted: changedTargets.length === targets.length
-      || (recoveryStatusObserved && recoveryStatus.state === "idle")
-  };
 }
 
 function PopupApp() {
@@ -402,6 +344,8 @@ function PopupApp() {
   const refreshProgressClearTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const expiredActivationRefreshTimers = useRef<Partial<Record<AccessSetupTarget, number>>>({});
   const refreshRunId = useRef(0);
+  const pendingAccessRechecks = useRef(new Set<AccessSetupTarget>());
+  const refreshIssue = useRef<{ targets: AccessSetupTarget[]; detail: string } | undefined>(undefined);
   const activeRefreshRunId = useRef<number | undefined>(undefined);
   const manualRefreshRunId = useRef<number | undefined>(undefined);
   const activationRequestInFlight = useRef(false);
@@ -505,9 +449,21 @@ function PopupApp() {
   requestModeRef.current = requestMode;
   selectionIdentityRef.current = selectionIdentity;
 
+  // Coalesce overlapping token events and completed portal checks. Never cancel
+  // a manual refresh or repeat a write to reconcile a changed session.
+  function requestAccessRecheck(targets: AccessSetupTarget[] = []): void {
+    targets.forEach((target) => pendingAccessRechecks.current.add(target));
+    if (activeRefreshRunId.current !== undefined || !pendingAccessRechecks.current.size) return;
+    const queued = [...pendingAccessRechecks.current];
+    pendingAccessRechecks.current.clear();
+    void refresh({ force: false, showLoading: false, suppressMessage: true, targets: queued, recheckOnly: true });
+  }
+
   function publishPortalRecoveryStatus(nextStatus: PortalRecoveryStatus): void {
+    const completed = portalRecoveryStatusRef.current.managedTargets.filter((target) => !nextStatus.managedTargets.includes(target));
     portalRecoveryStatusRef.current = nextStatus;
     setPortalRecoveryStatus(nextStatus);
+    if (completed.length) requestAccessRecheck(completed);
   }
 
   function publishTokenStatus(nextStatus: TokenStatus): void {
@@ -644,23 +600,33 @@ function PopupApp() {
   const identityContext = useMemo(() => getIdentityContext(tokenStatus), [tokenStatus]);
   useEffect(() => {
     let disposed = false, revision = 0;
+    let baseline: TokenStatus | null = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const changed = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
       if (area !== "session" || !TOKEN_STORAGE_KEYS.some((key) => changes[key])) return;
+      baseline ??= tokenStatusRef.current;
       const currentRevision = ++revision;
       clearTimeout(timer);
       timer = setTimeout(() => {
         void readTokenStatusWithRetry(tokenStatusRef.current).then((next) => {
           if (disposed || currentRevision !== revision) return;
-          const previous = getIdentityContext(tokenStatusRef.current);
+          const before = baseline ?? tokenStatusRef.current;
+          baseline = null;
+          const previous = getIdentityContext(before);
           const current = getIdentityContext(next);
           const changedAccount = previous.tenantId !== current.tenantId || previous.principalId !== current.principalId || previous.mismatch !== current.mismatch;
-          publishTokenStatus(next);
           if (changedAccount) {
+            pendingAccessRechecks.current.clear();
+            publishTokenStatus(next);
             setEligibleItems([]); setActiveItems([]);
             void refresh({ force: false, showLoading: false, suppressMessage: true, targets: enabledRoleFeatures,
-              recoverMissingPortalAccess: false }).catch(() => undefined);
+              recoverMissingPortalAccess: false });
+            return;
           }
+          const previousKeys = buildTargetCacheKeys(before, enabledRoleFeatures);
+          const nextKeys = buildTargetCacheKeys(next, enabledRoleFeatures);
+          if (activeRefreshRunId.current === undefined) publishTokenStatus(next);
+          requestAccessRecheck(enabledRoleFeatures.filter((target) => previousKeys[target] !== nextKeys[target]));
         }).catch(() => undefined);
       }, 100);
     };
@@ -698,7 +664,6 @@ function PopupApp() {
   useEffect(() => {
     if (
       portalRecoveryStatus.state === "idle"
-      || activeRefreshRunId.current !== undefined
       || isLoading
       || isRefreshing
       || !enabledRoleFeatures.length
@@ -709,19 +674,14 @@ function PopupApp() {
     let active = true;
     let timer: number | undefined;
     const pollRecovery = async () => {
-      const nextStatus = await readPortalRecoveryStatus(portalRecoveryStatusRef.current);
-      if (!active) {
+      if (activeRefreshRunId.current !== undefined) {
+        timer = window.setTimeout(() => void pollRecovery(), PORTAL_RECOVERY_BACKGROUND_POLL_INTERVAL_MS);
         return;
       }
-      publishPortalRecoveryStatus(nextStatus);
-      if (nextStatus.state === "idle" && activeRefreshRunId.current === undefined) {
-        void refresh({
-          force: false,
-          showLoading: false,
-          targets: enabledRoleFeatures,
-          recoverMissingPortalAccess: false
-        });
-      } else {
+      const nextStatus = await readPortalRecoveryStatus(portalRecoveryStatusRef.current);
+      if (!active) return;
+      if (activeRefreshRunId.current === undefined) publishPortalRecoveryStatus(nextStatus);
+      if (portalRecoveryStatusRef.current.state !== "idle") {
         timer = window.setTimeout(() => void pollRecovery(), PORTAL_RECOVERY_BACKGROUND_POLL_INTERVAL_MS);
       }
     };
@@ -927,11 +887,10 @@ function PopupApp() {
   }, [requestActivity.operations, requestActivity.tracked, hasActivationDataLoaded, identityContext.tenantId, identityContext.principalId]);
 
   function getApprovalRequestId(item: ActivationItem): string | undefined {
-    if (item.status === "active") return undefined;
-    if (item.status === "scheduled" || item.status === "pendingApproval") {
-      return item.pendingApprovalRequestId || waitingByScope.get(activationScopeKey(item))?.pendingApprovalRequestId;
-    }
-    return undefined;
+    if (item.status !== "scheduled" && item.status !== "pendingApproval") return undefined;
+    if (item.pendingApprovalRequestId) return item.pendingApprovalRequestId;
+    const tracked = waitingByScope.get(activationScopeKey(item));
+    return tracked?.status === item.status ? tracked.pendingApprovalRequestId : undefined;
   }
 
   function approvalRefreshKey(item: ActivationItem): string {
@@ -1224,6 +1183,7 @@ function PopupApp() {
     recoverMissingPortalAccess?: boolean;
     startPortalRecoveryInBackground?: boolean;
     quietWhenCached?: boolean;
+    recheckOnly?: boolean;
     userInitiated?: boolean;
   }) {
     const refreshStartedAt = Date.now();
@@ -1290,6 +1250,7 @@ function PopupApp() {
     const showProgressError = (detail: string, label?: string) => {
       if (surfaceRefreshErrors) {
         revealProgress();
+        refreshIssue.current = { targets: options.targets || enabledRoleFeatures, detail };
         setError(detail);
         setMessage("");
       }
@@ -1356,6 +1317,7 @@ function PopupApp() {
       setUnverifiedTargets((previous) => enabledRoleFeatures.filter((target) => {
         if (!refreshTargets.includes(target)) return previous.includes(target);
         if (currentKeys[target]?.endsWith(":missing")) return false;
+        if (previous.includes(target) && (!initialCacheView.eligibleCache[target]?.isFresh || !initialCacheView.activeCache[target]?.isFresh)) return true;
         return [currentCache.eligibleByTarget?.[target], currentCache.activeByTarget?.[target]].some((entry) =>
           entry && entry.cacheKey === currentKeys[target] && entry.errors.length
           && (entry.truncated || (entry.refreshStartedAt ?? 0) >= entry.fetchedAt)
@@ -1406,7 +1368,7 @@ function PopupApp() {
           || !initialCacheView.eligibleCache[target]?.isFresh
           || !initialCacheView.activeCache[target]?.isFresh
       );
-      let portalTokenRecoveryTargets = getPortalTokenRecoveryTargets({
+      const portalTokenRecoveryTargets = options.recheckOnly ? [] : getPortalTokenRecoveryTargets({
         cache: currentCache,
         enabledTargets: refreshTargets,
         staleTargets,
@@ -1425,188 +1387,109 @@ function PopupApp() {
       const portalProgressStep = portalTokenRecoveryTargets.length ? 3 : undefined;
       const sourceProgressStep = portalTokenRecoveryTargets.length ? 4 : 3;
       const saveProgressStep = refreshSteps.length;
-      let managedPortalRecoveryCompleted = false;
-      const pendingPortalRecoveryTargets = new Set<AccessSetupTarget>(
-        loadedRecoveryStatus.state === "idle"
-          ? []
-          : loadedRecoveryStatus.managedTargets.filter((target) => refreshTargets.includes(target))
-      );
-      if (options.recoverMissingPortalAccess && portalTokenRecoveryTargets.length) {
-        showProgressStep(
-          portalProgressStep!,
-          `Opening Microsoft portal access for ${portalTokenRecoveryTargets.map(tabLabel).join(", ")}`
-        );
-        const recovery = await openPortalPagesForTargets(portalTokenRecoveryTargets);
-        portalRecoveryJourneyCreatedAt = recovery.journeyCreatedAt;
-        if (!isCurrentRun()) {
-          return;
-        }
-        if (!recovery.managedCount) {
-          setHasActivationDataLoaded(true);
-          showProgressError(
-            "Microsoft portal pages could not be opened. Use Access Setup for details.",
-            "Microsoft portal access could not be opened"
-          );
-          return;
-        }
-        progressiveRecoveryStatus = await readPortalRecoveryStatus(progressiveRecoveryStatus);
-        publishPortalRecoveryStatus(progressiveRecoveryStatus);
-        showProgressStep(portalProgressStep!, "Waiting for Microsoft portal access");
-        const recovered = await waitForManagedPortalRecovery(portalTokenRecoveryTargets, loadedTokens, isCurrentRun);
-        if (!isCurrentRun()) {
-          return;
-        }
-        publishPortalRecoveryStatus(recovered.recoveryStatus);
-        progressiveRecoveryStatus = recovered.recoveryStatus;
-        if (recovered.recoveryStatus.state === "interactionRequired") {
-          progressiveTokens = recovered.tokens;
-          publishTokenStatus(progressiveTokens);
-          setAccessCapabilities(buildAccessCapabilityItems(progressiveTokens, currentCache, enabledRoleFeatures));
-          setHasActivationDataLoaded(true);
-          setError("");
-          setMessage("");
-          return;
-        }
-        if (!recovered.recoveryCompleted) {
-          setHasActivationDataLoaded(true);
-          showProgressError(
-            `Microsoft portal access was not captured in time${recovery.grouped ? " from the QuickPIM++ access refresh group" : ""}. Expand it only if Microsoft requires sign-in or another prompt.`,
-            "Waiting for Microsoft portal access timed out"
-          );
-          return;
-        }
-        progressiveTokens = recovered.tokens;
-        publishTokenStatus(progressiveTokens);
-        setAccessCapabilities(buildAccessCapabilityItems(progressiveTokens, currentCache, enabledRoleFeatures));
-        currentCacheView = getActivationCacheView(currentCache, progressiveTokens, enabledRoleFeatures, Date.now());
-        staleTargets = refreshTargets.filter(
-          (target) => options.force
-            || !currentCacheView.eligibleCache[target]?.isFresh
-            || !currentCacheView.activeCache[target]?.isFresh
-        );
-        managedPortalRecoveryCompleted = recovered.recoveryCompleted;
-      }
+      const pendingPortalRecoveryTargets = new Set(loadedRecoveryStatus.managedTargets);
+      const candidates = buildAccessCapabilityItems(loadedTokens, currentCache, portalTokenRecoveryTargets)
+        .filter((source) => !pendingPortalRecoveryTargets.has(source.target)
+          && (needsPortalSignInCheck(source, loadedTokens) || !source.failureKind))
+        .map((source) => source.target);
+      const mode = !options.force ? "stale" : options.suppressMessage ? "status" : "all";
+      const parallelReads = new Map<AccessSetupTarget, Promise<ActivationSnapshot>>();
+      let recoveryError = "";
+      let scannedOpenTabs = false;
+      const syncAccess = (tokens: TokenStatus) => {
+        progressiveTokens = tokens;
+        publishTokenStatus(tokens);
+        setAccessCapabilities(buildAccessCapabilityItems(tokens, currentCache, enabledRoleFeatures));
+        currentCacheView = getActivationCacheView(currentCache, tokens, enabledRoleFeatures, Date.now());
+      };
+      const needsRecovery = (targets: AccessSetupTarget[]) => buildAccessCapabilityItems(progressiveTokens, currentCache, targets)
+        .filter((capability) => needsPortalSignInCheck(capability, progressiveTokens))
+        .map((capability) => capability.target);
 
-      if (
-        options.startPortalRecoveryInBackground
-        && portalTokenRecoveryTargets.length
-        && hasSuccessfulActivationCache(currentCache, refreshTargets)
-      ) {
-        const targetsToStart = portalTokenRecoveryTargets.filter(
-          (target) => !pendingPortalRecoveryTargets.has(target)
-        );
+      if (candidates.length) {
+        // Start independent reads while Microsoft checks other sources. The
+        // worker also coalesces overlapping reads from newly opened popups.
+        for (const target of staleTargets) {
+          if (candidates.includes(target) || pendingPortalRecoveryTargets.has(target)) continue;
+          const read = fetchActivationSnapshot([target], mode);
+          parallelReads.set(target, read);
+          void read.catch(() => undefined); // Observed below unless this run is superseded.
+        }
+        const manual = Boolean(options.recoverMissingPortalAccess);
+        const background = options.startPortalRecoveryInBackground && hasSuccessfulActivationCache(currentCache, refreshTargets);
+        const initialRecovery = needsRecovery(candidates);
+        if (manual || !background || !initialRecovery.length || initialRecovery.some((target) => hasRequiredPortalToken(target, loadedTokens))) {
+          setIsRefreshing(true);
+          showProgressStep(portalProgressStep!, "Checking existing Microsoft portal tabs");
+          try {
+            scannedOpenTabs = true;
+            const scan = await sendMessage<PortalTokenRefreshResult>(
+              { action: "refreshPortalTokens" },
+              { timeoutMs: manual || background ? MANUAL_PORTAL_SCAN_TIMEOUT_MS : PORTAL_TOKEN_REFRESH_TIMEOUT_MS,
+                timeoutMessage: "Microsoft portal scan timed out." }
+            );
+            if (!isCurrentRun()) return;
+            if (isTokenStatus(scan?.tokenStatus)) syncAccess(scan.tokenStatus);
+          } catch {
+            // A sleeping tab must not prevent a manual recovery or block usable access.
+            if (!isCurrentRun()) return;
+          }
+        }
+        const targetsToStart = manual || background ? needsRecovery(candidates) : [];
         if (targetsToStart.length) {
           setIsRefreshing(true);
-          targetsToStart.forEach((target) => pendingPortalRecoveryTargets.add(target));
-          showProgressStep(
-            portalProgressStep!,
-            `Preparing Microsoft portal access for ${targetsToStart.map(tabLabel).join(", ")}`
-          );
+          showProgressStep(portalProgressStep!, `Preparing Microsoft portal access for ${targetsToStart.map(tabLabel).join(", ")}`);
+          let recovery: PortalRecoveryOpenResult | undefined;
           try {
-            const recovery = await startPortalRecoveryInBackground(targetsToStart);
+            recovery = await (manual ? openPortalPagesForTargets(targetsToStart) : startPortalRecoveryInBackground(targetsToStart));
             portalRecoveryJourneyCreatedAt = recovery.journeyCreatedAt;
-            if (!isCurrentRun()) {
-              return;
-            }
-            if (!recovery.managedCount) {
-              targetsToStart.forEach((target) => pendingPortalRecoveryTargets.delete(target));
-            }
-            progressiveRecoveryStatus = await readPortalRecoveryStatus(progressiveRecoveryStatus);
-            publishPortalRecoveryStatus(progressiveRecoveryStatus);
-            if (progressiveRecoveryStatus.state !== "idle") {
-              targetsToStart.forEach((target) => pendingPortalRecoveryTargets.delete(target));
-            }
-            progressiveRecoveryStatus.managedTargets
-              .filter((target) => refreshTargets.includes(target))
-              .forEach((target) => pendingPortalRecoveryTargets.add(target));
-
-            progressiveTokens = await readTokenStatusWithRetry(progressiveTokens);
-            publishTokenStatus(progressiveTokens);
-            setAccessCapabilities(buildAccessCapabilityItems(progressiveTokens, currentCache, enabledRoleFeatures));
-            currentCacheView = getActivationCacheView(currentCache, progressiveTokens, enabledRoleFeatures, Date.now());
-            staleTargets = refreshTargets.filter(
-              (target) => options.force
-                || !currentCacheView.eligibleCache[target]?.isFresh
-                || !currentCacheView.activeCache[target]?.isFresh
-            );
-            portalTokenRecoveryTargets = getPortalTokenRecoveryTargets({
-              cache: currentCache,
-              enabledTargets: refreshTargets,
-              staleTargets,
-              tokenStatus: progressiveTokens,
-              force: options.force,
-              now: Date.now()
-            });
-            const unresolvedRecoveryTargets = new Set(portalTokenRecoveryTargets);
-            targetsToStart
-              .filter((target) => !unresolvedRecoveryTargets.has(target))
-              .forEach((target) => pendingPortalRecoveryTargets.delete(target));
-            if (
-              recovery.managedCount
-              && progressiveRecoveryStatus.state === "idle"
-              && targetsToStart.some((target) => unresolvedRecoveryTargets.has(target))
-            ) {
-              progressiveRecoveryStatus = sanitizePortalRecoveryStatus({
-                state: "waiting",
-                managedTargets: targetsToStart.filter((target) => unresolvedRecoveryTargets.has(target)),
-                interactionTargets: [],
-                grouped: recovery.grouped
-              });
-              publishPortalRecoveryStatus(progressiveRecoveryStatus);
-            }
-          } catch (recoveryError) {
-            if (!isOperationTimeoutError(recoveryError)) {
-              targetsToStart.forEach((target) => pendingPortalRecoveryTargets.delete(target));
-            }
-            // A timed-out runtime response does not cancel the background tab
-            // operation. The next popup open will reconcile its durable session.
+            if (manual && !recovery.managedCount) recoveryError = "Microsoft portal pages could not be opened. Use Access Setup for details.";
+          } catch (error) {
+            if (manual && !isOperationTimeoutError(error)) recoveryError = sanitizeErrorMessage(error);
           }
-        }
-      }
-
-      if (pendingPortalRecoveryTargets.size) {
-        staleTargets = staleTargets.filter((target) => !pendingPortalRecoveryTargets.has(target));
-        if (!canShowCachedData) {
-          setHasActivationDataLoaded(true);
-          setIsLoading(false);
-        }
-      }
-
-      const passiveRecoveryTargets = portalTokenRecoveryTargets.filter(
-        (target) => !pendingPortalRecoveryTargets.has(target)
-      );
-      if (passiveRecoveryTargets.length && !managedPortalRecoveryCompleted) {
-        setIsRefreshing(true);
-        showProgressStep(portalProgressStep!, "Checking existing Microsoft portal tabs");
-        try {
-          const tokenRefresh = await sendMessage<PortalTokenRefreshResult>(
-            { action: "refreshPortalTokens" },
-            { timeoutMs: PORTAL_TOKEN_REFRESH_TIMEOUT_MS, timeoutMessage: "Portal token scan timed out. Continuing with the currently captured tokens." }
+          if (!isCurrentRun()) return;
+          // The worker owns sign-in, MFA and durable verification. Never wait
+          // for every portal to complete before returning other role data.
+          const [tokens, status] = await Promise.all([
+            readTokenStatusWithRetry(progressiveTokens), readPortalRecoveryStatus(progressiveRecoveryStatus)
+          ]);
+          if (!isCurrentRun()) return;
+          syncAccess(tokens);
+          progressiveRecoveryStatus = status;
+          const waiting = targetsToStart.filter((target) =>
+            !hasPortalRecoveryTokenChanged(target, getPortalRecoveryTokenSignature(loadedTokens, target), tokens)
           );
-          if (!isCurrentRun()) {
-            return;
+          if (status.state === "idle" && recovery?.managedCount && waiting.length) {
+            // Startup can precede the durable session becoming visible.
+            progressiveRecoveryStatus = sanitizePortalRecoveryStatus({
+              state: "waiting", managedTargets: waiting, interactionTargets: [], grouped: recovery.grouped
+            });
           }
-          if (isTokenStatus(tokenRefresh?.tokenStatus)) progressiveTokens = tokenRefresh.tokenStatus;
-          publishTokenStatus(progressiveTokens);
-          setAccessCapabilities(buildAccessCapabilityItems(progressiveTokens, currentCache, enabledRoleFeatures));
-          currentCacheView = getActivationCacheView(currentCache, progressiveTokens, enabledRoleFeatures, Date.now());
-          staleTargets = refreshTargets.filter(
-            (target) => options.force
-              || !currentCacheView.eligibleCache[target]?.isFresh
-              || !currentCacheView.activeCache[target]?.isFresh
-          ).filter((target) => !pendingPortalRecoveryTargets.has(target));
-        } catch {
-          // Existing tokens and cached data remain usable when no portal tab can answer the optional scan.
+          publishPortalRecoveryStatus(progressiveRecoveryStatus);
+          pendingPortalRecoveryTargets.clear();
+          progressiveRecoveryStatus.managedTargets.forEach((target) => pendingPortalRecoveryTargets.add(target));
         }
       }
+
+      staleTargets = refreshTargets.filter((target) => !pendingPortalRecoveryTargets.has(target)
+        && (options.force || !currentCacheView.eligibleCache[target]?.isFresh || !currentCacheView.activeCache[target]?.isFresh));
+      const clearResolvedIssue = () => {
+        const issue = refreshIssue.current;
+        if (!issue || !options.recheckOnly || !issue.targets.some((target) => refreshTargets.includes(target))) return;
+        const view = getActivationCacheView(progressiveCache, progressiveTokens, enabledRoleFeatures, Date.now());
+        if (!issue.targets.every((target) => view.eligibleCache[target]?.isFresh && view.activeCache[target]?.isFresh)) return;
+        setError((message) => message === issue.detail ? "" : message);
+        setRefreshProgress((progress) => progress?.error === issue.detail ? null : progress);
+        refreshIssue.current = undefined;
+      };
       showProgressStep(
         sourceProgressStep,
         staleTargets.length
           ? `Fetching latest data from ${staleTargets.length} role source${staleTargets.length === 1 ? "" : "s"} in parallel`
-          : "Role data is already current"
+          : pendingPortalRecoveryTargets.size ? "Waiting for Microsoft access" : "Role data is already current"
       );
       if (!staleTargets.length) {
-        if (!canShowCachedData) {
+        if (!canShowCachedData || progressiveTokens !== loadedTokens) {
           renderLoadedActivationData(
             progressiveTokens,
             currentCache,
@@ -1620,7 +1503,9 @@ function PopupApp() {
           setMessage("");
         }
         showProgressStep(saveProgressStep, "Finalizing current data");
-        showProgressComplete("Access data is current");
+        if (recoveryError) showProgressError(recoveryError, "Microsoft access needs attention");
+        else showProgressComplete(pendingPortalRecoveryTargets.size ? "Microsoft access is being checked" : "Access data is current");
+        clearResolvedIssue();
         return;
       }
 
@@ -1633,7 +1518,7 @@ function PopupApp() {
       const eligibleResultsByTarget: Partial<Record<AccessSetupTarget, ActivationSnapshot["eligible"]>> = {};
       const activeResultsByTarget: Partial<Record<AccessSetupTarget, ActivationSnapshot["active"]>> = {};
       const successfulRefreshTargets = new Set<AccessSetupTarget>();
-      const transportErrors: string[] = [];
+      const transportErrors: string[] = recoveryError ? [recoveryError] : [];
       const markVerification = (target: AccessSetupTarget, verified: boolean) => {
         setUnverifiedTargets((previous) => verified
           ? previous.filter((entry) => entry !== target)
@@ -1644,14 +1529,21 @@ function PopupApp() {
       await Promise.all(staleTargets.map(async (target) => {
         let targetSucceeded = false;
         try {
-          const mode = !options.force ? "stale" : options.suppressMessage ? "status" : "all";
-          const snapshot = await fetchActivationSnapshot([target], mode);
+          const early = parallelReads.get(target);
+          const snapshot = await (early && buildTargetCacheKey(loadedTokens, target) === buildTargetCacheKey(progressiveTokens, target)
+            ? early : fetchActivationSnapshot([target], mode));
           if (!isCurrentRun()) {
             return;
           }
 
           const fetchedAt = Date.now();
-          if (isTokenStatus(snapshot.tokenStatus)) progressiveTokens = snapshot.tokenStatus;
+          // A concurrent Azure response cannot replace a newer Graph status (or vice versa).
+          if (isTokenStatus(snapshot.tokenStatus)
+            && buildTargetCacheKey(snapshot.tokenStatus, target) !== buildTargetCacheKey(progressiveTokens, target)) {
+            if (!options.recheckOnly) requestAccessRecheck([target]);
+            markVerification(target, false);
+            return;
+          }
           const targetCacheKeys = buildTargetCacheKeys(progressiveTokens, enabledRoleFeatures);
           const eligibleResult = snapshot.eligibleByTarget?.[target]
             || splitActivationResultByTarget(snapshot.eligible, [target])[target]
@@ -1709,6 +1601,19 @@ function PopupApp() {
           );
           targetSucceeded = !eligibleResult.errors.length && !activeResult.errors.length;
           markVerification(target, targetSucceeded || Boolean(targetCacheKeys[target]?.endsWith(":missing")));
+          if (!targetSucceeded && !options.recheckOnly && !scannedOpenTabs
+            && [...eligibleResult.errors, ...activeResult.errors].some((error) => {
+              const kind = classifyAccessFailure(error);
+              return kind === "rejectedToken" || kind === "expiredToken";
+            })) {
+            // Access may have been revoked before its advertised expiry. Check
+            // existing tabs once across sources. Only a changed session causes
+            // a new read through the storage listener or on the next popup open.
+            scannedOpenTabs = true;
+            void sendMessage<PortalTokenRefreshResult>({ action: "refreshPortalTokens" },
+              { timeoutMs: PORTAL_TOKEN_REFRESH_TIMEOUT_MS, timeoutMessage: "Microsoft portal scan timed out." }
+            ).catch(() => undefined);
+          }
           if (targetSucceeded) {
             successfulRefreshTargets.add(target);
             markActivationTargetsResolved(buildTokenCacheKey(progressiveTokens), [target]);
@@ -1767,7 +1672,11 @@ function PopupApp() {
             successfulRefreshTargets.delete(target);
             markVerification(target, false);
             const detail = targetError instanceof Error ? targetError.message : String(targetError);
-            transportErrors.push(`${tabLabel(target)}: ${detail}`);
+            if (!options.recheckOnly && detail.includes("Access changed during refresh")) {
+              requestAccessRecheck([target]);
+            } else {
+              transportErrors.push(`${tabLabel(target)}: ${detail}`);
+            }
           }
         } finally {
           if (!isCurrentRun()) {
@@ -1854,6 +1763,7 @@ function PopupApp() {
         }
       }
       progressiveRecoveryStatus = await readPortalRecoveryStatus(progressiveRecoveryStatus);
+      if (!isCurrentRun()) return;
       publishPortalRecoveryStatus(progressiveRecoveryStatus);
       const loadErrors = filterLoadErrorsForAccessState([
         ...Object.values(eligibleResultsByTarget).flatMap((result) => result.errors || []),
@@ -1875,6 +1785,7 @@ function PopupApp() {
         if (!options.suppressMessage && surfaceRefreshErrors) {
           setMessage("");
         }
+        clearResolvedIssue();
         showProgressComplete(remainingAccessTargets.length ? "Available role data loaded" : "Refresh complete");
         if (options.force && !loadErrors.length && !remainingAccessTargets.length && successfulRefreshTargets.size === staleTargets.length) {
           setRefreshSuccessKey(Date.now());
@@ -1907,14 +1818,13 @@ function PopupApp() {
         setIsRefreshing(false);
         if (progressVisible && refreshCompleted) {
           refreshProgressClearTimer.current = setTimeout(() => {
-            if (refreshRunId.current === runId) {
-              setRefreshProgress(null);
-            }
+            setRefreshProgress((progress) => progress?.operationId === `refresh-${runId}` ? null : progress);
             refreshProgressClearTimer.current = undefined;
           }, 350);
         } else if (progressVisible && liveProgress?.status !== "error") {
           setRefreshProgress(null);
         }
+        requestAccessRecheck();
       }
     }
   }
@@ -2357,8 +2267,14 @@ function PopupApp() {
       {!reviewing && <header className="app-header">
         <div className="brand">
           <img src="/img/QuickPim48.png" alt="" />
-          <h1>QuickPIM++</h1>
-          {hasActivationDataLoaded && <span className="visually-hidden">{eligibleCount} eligible {eligibleCount === 1 ? "item" : "items"}</span>}
+          <div>
+            <h1>QuickPIM++</h1>
+            {hasActivationDataLoaded && <span className="access-count" role="status">
+              {currentRoleTab && (currentRoleTab !== "all" || search.trim() || quickFilters.size > 0)
+                ? `${visibleEligibleItems.length} ${visibleEligibleItems.length === 1 ? "item" : "items"} shown`
+                : `${eligibleCount} eligible ${eligibleCount === 1 ? "item" : "items"}`}
+            </span>}
+          </div>
         </div>
         <div className="header-actions" aria-label="Popup actions">
           <AccountMenu identity={identityContext} sources={accessSourceStatuses} summary={accessStatusSummary}
@@ -2419,10 +2335,18 @@ function PopupApp() {
 
       {unverifiedTargets.map((target) => (
         <div key={target} className="verification-error" role="status">
-          <span><strong>{tabLabel(target)}</strong> · Status unavailable.
-            {lastVerifiedAt[target] ? ` Last checked ${new Date(lastVerifiedAt[target]!).toLocaleString()}.` : " Check again before requesting access."}</span>
-          <button className="btn" aria-label={`Retry ${tabLabel(target)}`} disabled={isManualRefreshing}
-            onClick={() => void refresh({ force: true, targets: [target], showLoading: false, userInitiated: true })}>Retry</button>
+          <span><strong>{tabLabel(target)}</strong> · {accessCapabilities.some((source) => source.target === target
+            && source.status === "limited" && source.failureKind === "rejectedToken")
+            ? "Microsoft rejected this session. Retry to refresh access."
+            : `Status unavailable. ${lastVerifiedAt[target] ? "Last checked " + new Date(lastVerifiedAt[target]!).toLocaleString() + "." : "Check again before requesting access."}`}</span>
+          <button className="btn" aria-label={`Retry ${tabLabel(target)}`}
+            disabled={isManualRefreshing || (portalRecoveryStatus.managedTargets.includes(target) && !portalRecoveryStatus.interactionTargets.includes(target))}
+            onClick={() => {
+              if (manualRefreshRunId.current !== undefined) return;
+              if (portalRecoveryStatus.interactionTargets.includes(target)) void continueMicrosoftSignIn();
+              else void refresh({ force: true, targets: [target], showLoading: false, userInitiated: true, recoverMissingPortalAccess: true });
+            }}>{portalRecoveryStatus.interactionTargets.includes(target) ? "Sign in"
+              : portalRecoveryStatus.managedTargets.includes(target) ? "Checking…" : "Retry"}</button>
         </div>
       ))}
 
@@ -2502,35 +2426,34 @@ function PopupApp() {
         <>
           {!reviewing && <>
           <section className="access-tools" aria-label="Find access">
-            <div className="access-search">
-              <Glyph name="search" />
-              <input ref={searchRef} value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search roles, groups and scopes"
-                aria-label="Filter roles" aria-keyshortcuts="/" maxLength={MAX_SEARCH_LENGTH} onKeyDown={(event) => {
-                  if (event.key === "Escape" && search) { setSearch(""); event.preventDefault(); }
-                }} />
-              {search ? <button className="field-clear-button" onClick={() => { setSearch(""); searchRef.current?.focus(); }}
-                title="Clear search" aria-label="Clear search"><ClearIcon /></button> : <kbd>/</kbd>}
+            <div className="source-tabs" role="group" aria-label="Filter by source">
+              {visibleTabs.map((source) => source === "bundles" ? (
+                <button key={source} className="open-bundles" onClick={() => {
+                  lastSource.current = tab; setTab("bundles"); setReplaceBundleId(undefined);
+                }}><Glyph name="layers" />Bundles</button>
+              ) : (
+                <button key={source} value={source} aria-pressed={currentRoleTab === source}
+                  aria-label={tabLabel(source)} onClick={() => setTab(source)}>
+                  {source !== "all" && <AccessIcon type={source} />}
+                  {source === "all" ? "All" : tabLabel(source)}
+                </button>
+              ))}
             </div>
             <div className="access-filters">
-              <div className="source-select">
-                <select aria-label="Filter by source" value={currentRoleTab} onChange={(event) => setTab(event.target.value as PopupTab)}>
-                  {visibleTabs.filter((source) => source !== "bundles").map((source) =>
-                    <option key={source} value={source}>{tabLabel(source)}</option>)}
-                </select>
-                <ChevronDownIcon />
+              <div className="access-search">
+                <Glyph name="search" />
+                <input ref={searchRef} value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Name or scope"
+                  aria-label="Filter roles" aria-keyshortcuts="/" maxLength={MAX_SEARCH_LENGTH} onKeyDown={(event) => {
+                    if (event.key === "Escape" && search) { setSearch(""); event.preventDefault(); }
+                  }} />
+                {search ? <button className="field-clear-button" onClick={() => { setSearch(""); searchRef.current?.focus(); }}
+                  title="Clear search" aria-label="Clear search"><ClearIcon /></button> : <kbd>/</kbd>}
               </div>
+              <SortMenu mode={sortMode} direction={sortDirection} onSelect={selectSortMode} />
               <label title="Show activated PIM access"><input type="checkbox" checked={quickFilters.has("active")}
                 onChange={() => toggleQuickFilter("active")} />Active</label>
               <label title="Approvals, scheduled access and requests in progress"><input type="checkbox" checked={quickFilters.has("pending")}
                 onChange={() => toggleQuickFilter("pending")} />Pending{pendingCount > 0 && <span className="pending-count">{pendingCount}</span>}</label>
-              {enabledFeatures.has("bundles") && <button className="open-bundles" onClick={() => {
-                lastSource.current = tab; setTab("bundles"); setReplaceBundleId(undefined);
-              }}><Glyph name="layers" />Bundles</button>}
-            </div>
-            <div className="list-heading">
-              <span>Access</span>
-              <span className="visually-hidden" role="status">{visibleEligibleItems.length} {visibleEligibleItems.length === 1 ? "item" : "items"} shown</span>
-              <SortMenu mode={sortMode} direction={sortDirection} onSelect={selectSortMode} />
             </div>
           </section>
           <section className="content access-list" aria-label={tabLabel(currentRoleTab)} ref={accessListRef}>
@@ -2635,7 +2558,7 @@ function PopupApp() {
                     {bundle.itemIds.map((id) => {
                       const item = getItemByPersistedId(itemsById, id);
                       const skip = !item ? "Unavailable" : item.status === "active" ? "Already active" :
-                        item.status === "scheduled" ? "Scheduled" : item.status === "pendingApproval" ? "Awaiting approval" :
+                        item.status === "scheduled" || item.status === "pendingApproval" ? formatActivationItemStatusLabel(item) :
                         requestProgressForItem(item)?.label || (isUnavailable(item) ? "Check status" : "");
                       return <div key={id} className="bundle-target">
                         <span>{item ? getDisplayName(item, settings, referenceData) : settings.aliasesByItemId[id] || id}
@@ -3023,7 +2946,7 @@ function SortMenu({
         aria-label={`Sort roles by ${selectedLabel}, ${direction}`}
         title={`Sort by ${selectedLabel}. Select ${selectedLabel} again to reverse the order.`}
       >
-        <span className="sort-menu-label">{selectedLabel}</span>
+        <span className="sort-menu-label">{mode === "activationCount" ? "Count" : selectedLabel}</span>
         <span className="sort-direction" aria-hidden="true">{direction === "ascending" ? "↑" : "↓"}</span>
       </summary>
       <div className="sort-menu-options" role="menu" aria-label="Sort roles" onKeyDown={(event) => {
@@ -3121,6 +3044,56 @@ function DismissibleErrorMessage({
   );
 }
 
+function JustificationPicker({ settings, value, disabled, onChoose }: {
+  settings: QuickPimSettings;
+  value: string;
+  disabled: boolean;
+  onChoose: (reason: string) => void;
+}) {
+  const [preferred, setPreferred] = useState<"history" | "saved">("history");
+  const saved = settings.savedJustifications;
+  const savedKeys = new Set(saved.map((item) => item.toLowerCase()));
+  const history = settings.recentJustifications.filter((item) => !savedKeys.has(item.toLowerCase()));
+  if (!history.length && !saved.length) return null;
+  const view = !history.length ? "saved" : !saved.length ? "history" : preferred;
+  const reasons = view === "history" ? history : saved;
+
+  return (
+    <div className="justification-shortcuts">
+      <div className="justification-view-switch" role="tablist" aria-label="Justification source">
+        {(["history", "saved"] as const).map((source) => (
+          <button key={source} type="button" role="tab" aria-selected={view === source}
+            aria-controls="justification-picker-list" tabIndex={view === source ? 0 : -1}
+            className={view === source ? "active" : ""}
+            disabled={!(source === "history" ? history : saved).length}
+            onClick={() => setPreferred(source)}
+            onKeyDown={(event) => {
+              if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+              event.preventDefault();
+              if (!history.length || !saved.length) return;
+              const next = event.key === "Home" ? "history" : event.key === "End" ? "saved"
+                : source === "history" ? "saved" : "history";
+              setPreferred(next);
+              const tabs = event.currentTarget.parentElement?.querySelectorAll("button");
+              tabs?.[next === "history" ? 0 : 1].focus();
+            }}>
+            {source === "history" ? "History" : "Saved"}
+          </button>
+        ))}
+      </div>
+      <div key={view} className="justification-picker-list" id="justification-picker-list" role="tabpanel"
+        aria-label={view === "saved" ? "Saved justifications" : "Justification history"}>
+        {reasons.map((item) => (
+          <button key={item} type="button" className="justification-picker-option"
+            aria-current={value === item || undefined} disabled={disabled} onClick={() => onChoose(item)}>
+            {item}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function ActivationBar(props: {
   durationHours: number;
   setDurationHours: (value: number) => void;
@@ -3153,23 +3126,12 @@ function ActivationBar(props: {
   const hasSelection = props.selectedCount > 0;
   const isDeactivateMode = props.requestMode === "deactivate";
   const isActivateMode = props.requestMode !== "deactivate";
-  const savedJustifications = props.settings.savedJustifications;
-  const savedLookup = new Set(savedJustifications.map((item) => item.toLowerCase()));
-  const recentJustifications = props.settings.recentJustifications.filter((item) => !savedLookup.has(item.toLowerCase()));
-  const [preferredJustificationView, setPreferredJustificationView] = useState<"history" | "saved">("history");
-  const justificationView = preferredJustificationView === "history" && !recentJustifications.length && savedJustifications.length
-    ? "saved"
-    : preferredJustificationView === "saved" && !savedJustifications.length && recentJustifications.length
-      ? "history"
-      : preferredJustificationView;
   const showJustificationField = isDeactivateMode || props.requirements.needsJustification;
-  const showJustificationShortcuts = showJustificationField && (recentJustifications.length > 0 || savedJustifications.length > 0);
-  const visibleJustifications = justificationView === "saved" ? savedJustifications : recentJustifications;
+  const justificationInput = useRef<HTMLTextAreaElement>(null);
   const selectedDuration = props.durationOptions.some((option) => option.value === props.durationHours)
     ? props.durationHours
     : props.durationOptions[0]?.value;
 
-  const picker = useRef<HTMLDetailsElement>(null);
   const reviewTitle = useRef<HTMLHeadingElement>(null);
   const continueButton = useRef<HTMLButtonElement>(null);
   const wasOpen = useRef(false);
@@ -3206,24 +3168,36 @@ function ActivationBar(props: {
           <h1 tabIndex={-1} ref={reviewTitle}>Review {isDeactivateMode ? "deactivation" : "activation"}</h1>
           <span title={props.identity.detail}>{account}{props.identity.tenantId && ` · Tenant …${props.identity.tenantId.slice(-6)}`}</span>
         </div>
-        <span className="review-avatar" aria-hidden="true">{account.split("@")[0].split(/[. _-]/).slice(0, 2).map((part) => part[0]).join("").toUpperCase()}</span>
       </header>
-      <div className="activation-review-scroll">
-          <section aria-label="Selected access">
-            <h2>Selected access</h2>
-            {props.items.map((item) => {
-              const name = getDisplayName(item, props.settings, props.referenceData);
-              const scope = getScopeLabel(item, props.referenceData);
-              return <div key={item.id} className="review-target">
-                <AccessIcon type={item.type} tile />
-                <div><strong>{name}</strong>
-                  {item.sourceName && name !== item.sourceName && <small>{item.sourceName}</small>}
-                  <small>{sourceLabel(item)} · {scope}{isActivateMode && item.activationRequirements?.approval && " · Approval required"}</small>
-                </div>
-                <button className="btn icon-btn" aria-label={`Remove ${name}, ${scope}`} title="Remove from selection"
-                  disabled={props.isActivating} onClick={() => props.onRemove(item.id)}><ClearIcon /></button>
-              </div>;
-            })}
+      <div className={props.selectedCount > 1 ? "activation-review-scroll multi-review" : "activation-review-scroll"}>
+          <section className="review-targets" aria-label="Selected access">
+            {props.selectedCount > 1 && (
+              <div className="review-targets-heading">
+                <h2>Selected access ({props.selectedCount})</h2>
+                <span>{isDeactivateMode ? "One note for all items" : "One duration for all items. Individual policies apply."}</span>
+              </div>
+            )}
+            <div className="review-items">
+              {props.items.map((item) => {
+                const name = getDisplayName(item, props.settings, props.referenceData);
+                const scope = getScopeLabel(item, props.referenceData);
+                return <div key={item.id} className="review-target">
+                  <AccessIcon type={item.type} tile={props.selectedCount === 1} />
+                  <div>
+                    <strong>{name.split(/(?<=_)/).map((part, index) =>
+                      index ? <Fragment key={index}><wbr />{part}</Fragment> : part
+                    )}</strong>{" "}
+                    {item.sourceName && name !== item.sourceName && <small>{item.sourceName}</small>}
+                    <div className="review-meta">
+                      <small>{sourceLabel(item)} · {scope}</small>{" "}
+                      {isActivateMode && requiresActivationApproval(item) && <span className="badge pendingApproval">Approval required</span>}
+                    </div>
+                  </div>
+                  <button className="btn icon-btn" aria-label={`Remove ${name}, ${scope}`} title="Remove from selection"
+                    disabled={props.isActivating} onClick={() => props.onRemove(item.id)}><ClearIcon /></button>
+                </div>;
+              })}
+            </div>
           </section>
           {isActivateMode && props.selectedDirectoryRoleCount > 4 ? (
             <div className="practice-warning" role="status">
@@ -3254,6 +3228,21 @@ function ActivationBar(props: {
               </div>
             </div>
           ) : null}
+          {props.blocked && <div className="verification-error" role="alert">Check the selected access before continuing. Some items are unavailable.</div>}
+          {isActivateMode && props.requirements.needsTicket && (
+            <div className="activation-grid">
+              <div className="field">
+                <label htmlFor="ticket-system">Ticket system <span className="required-marker" aria-hidden="true">*</span></label>
+                <input id="ticket-system" className="input" required disabled={props.isActivating} maxLength={128}
+                  value={props.ticketSystem} onChange={(event) => props.setTicketSystem(event.target.value)} />
+              </div>
+              <div className="field">
+                <label htmlFor="ticket-number">Ticket number <span className="required-marker" aria-hidden="true">*</span></label>
+                <input id="ticket-number" className="input" required disabled={props.isActivating} maxLength={128}
+                  value={props.ticketNumber} onChange={(event) => props.setTicketNumber(event.target.value)} />
+              </div>
+            </div>
+          )}
           {showJustificationField ? (
             <div className="field activation-form-field">
               <label htmlFor="activation-justification">
@@ -3261,7 +3250,9 @@ function ActivationBar(props: {
               </label>
               <div className="justification-input-wrapper">
                 <textarea
+                  ref={justificationInput}
                   id="activation-justification"
+                  aria-required={props.requirements.needsJustification}
                   disabled={props.isActivating}
                   className="textarea justification-textarea"
                   rows={2}
@@ -3281,72 +3272,15 @@ function ActivationBar(props: {
                   <SaveIcon />
                 </button>
               </div>
-              {showJustificationShortcuts ? (
-            <details className="justification-shortcuts" ref={picker} onToggle={(event) => {
-                if (event.currentTarget.open) picker.current?.querySelector(".justification-picker-list")?.scrollIntoView?.({ block: "nearest" });
-              }}>
-              <summary>{savedJustifications.length ? "Saved reasons" : "Recent reasons"} <ChevronDownIcon /></summary>
-              <div className="justification-view-switch" role="tablist" aria-label="Justification source">
-                <button
-                  className={justificationView === "history" ? "active" : ""}
-                  type="button"
-                  role="tab"
-                  aria-selected={justificationView === "history"}
-                  aria-controls="justification-picker-list"
-                  disabled={!recentJustifications.length}
-                  onClick={() => setPreferredJustificationView("history")}
-                >
-                  History
-                </button>
-                <button
-                  className={justificationView === "saved" ? "active" : ""}
-                  type="button"
-                  role="tab"
-                  aria-selected={justificationView === "saved"}
-                  aria-controls="justification-picker-list"
-                  disabled={!savedJustifications.length}
-                  onClick={() => setPreferredJustificationView("saved")}
-                >
-                  Saved
-                </button>
-              </div>
-              <div
-                className="justification-picker-list"
-                id="justification-picker-list"
-                role="tabpanel"
-                aria-label={justificationView === "saved" ? "Saved justifications" : "Justification history"}
-              >
-                {visibleJustifications.map((item) => (
-                  <button
-                    className="justification-picker-option"
-                    disabled={props.isActivating}
-                    type="button"
-                    key={`${justificationView}:${item}`}
-                    onClick={() => {
-                      props.setJustification(item);
-                      if (picker.current) picker.current.open = false;
-                      document.getElementById("activation-justification")?.focus();
-                    }}
-                  >
-                    {item}
-                  </button>
-                ))}
-              </div>
-            </details>
-              ) : null}
             </div>
           ) : null}
-          {isActivateMode && props.requirements.needsTicket ? (
-            <div className="activation-grid">
-              <input className="input" disabled={props.isActivating} maxLength={128} aria-label="Ticket system" value={props.ticketSystem} onChange={(event) => props.setTicketSystem(event.target.value)} placeholder="Ticket system" />
-              <input className="input" disabled={props.isActivating} maxLength={128} aria-label="Ticket number" value={props.ticketNumber} onChange={(event) => props.setTicketNumber(event.target.value)} placeholder="Ticket number" />
-            </div>
-          ) : null}
-          {props.blocked && <div className="verification-error" role="alert">Check the selected access before continuing. Some items are unavailable.</div>}
-          {props.selectedCount > 1 && <div className="shared-note">
-            {isDeactivateMode ? "The same note applies to all selected items." :
-              "The same duration applies to all items. Required fields follow each item’s policy."}
-          </div>}
+          {showJustificationField && (
+            <JustificationPicker settings={props.settings} value={props.justification} disabled={props.isActivating}
+              onChoose={(reason) => {
+                props.setJustification(reason);
+                justificationInput.current?.focus();
+              }} />
+          )}
       </div>
       <footer className="selection-footer activation-review-actions">
         <div className="selection-info">
