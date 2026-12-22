@@ -1,6 +1,6 @@
 {
   "name": "quickpim-plusplus",
-  "version": "2.20.1",
+  "version": "2.21.0",
   "private": true,
   "packageManager": "npm@11.6.2",
   "engines": {
@@ -19,6 +19,8 @@
     "test:e2e": "playwright test"
   },
   "dependencies": {
+    "age-encryption": "0.4.0",
+    "fflate": "0.8.4",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
@@ -29,11 +31,12 @@
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^6.0.2",
-    "jsdom": "^26.0.0",
+    "fake-indexeddb": "6.2.9",
+    "jsdom": "^29.1.1",
+    "picomatch": "file:vendor/quickpim-picomatch",
     "typescript": "^5.8.0",
-    "vite": "^8.0.16",
-    "vitest": "^4.1.12",
-    "picomatch": "file:vendor/quickpim-picomatch"
+    "vite": "^8.4.5",
+    "vitest": "^4.1.12"
   },
   "overrides": {
     "picomatch": "$picomatch"

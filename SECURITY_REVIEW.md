@@ -1,6 +1,12 @@
 # QuickPIM++ Security Review
 
-Reviewed for v2.20.1.
+Reviewed for v2.21.0.
+
+## v2.21.0 Optional encrypted troubleshooting
+
+Recording is off by default. The extension records only structured summaries, with temporary labels for accounts and scoped roles. Capturing a response requires the same recording session that began the call. Clearing the log invalidates pending writes. Disabling recording and resetting the extension erase local troubleshooting data.
+
+QuickPIM++ encrypts events locally with age-encryption before storing them. A user can download the encrypted files as a ZIP assembled with fflate. The private key stays outside the extension. This release adds no browser permission or upload service.
 
 ## v2.20.1 Session refresh and approval checks
 
@@ -136,6 +142,9 @@ QuickPIM++ is a local MV3 browser extension that captures Microsoft Graph and Az
 - Expired or invalid stored tokens are cleared when detected.
 - Errors are redacted before being displayed or returned from the background worker.
 - The diagnostics support report contains aggregate counts and sanitized capability state only. It excludes tokens, authorization headers, account names, role names, full object IDs, tickets, and justification text.
+- Advanced troubleshooting is a separate, opt-in timeline. The worker reconstructs event summaries from fixed labels and bounded numbers. A rotating non-exportable HMAC key creates temporary account and scoped-role labels. The extension stores only encrypted event batches plus local indexing and rotation metadata. The feature adds no network endpoint or permission.
+- Each batch uses an age hybrid post-quantum public recipient. The private key is absent from the extension. The encrypted incident marker includes a digest over the ordered encrypted batches. This detects missing, altered or reordered parts. Anyone with the public key can construct a report, so its contents must be treated as untrusted input.
+- Diagnostic controls require a top-level settings sender. The popup can only report enumerated UI events and request a shortcut export. Clear and disable invalidate pending work, rotate or destroy the label key and clear IndexedDB. Startup resumes interrupted purges. Neither recording consent nor report data is included in sync or settings backups.
 - Activation and deactivation operations are journaled in bounded local storage without bearer tokens. The background worker owns the Microsoft request, so closing the popup does not cancel it; reopening the popup reconnects to its progress and result. Accepted and uncertain items are checkpointed independently so a browser restart can reconcile them without blindly resending a privileged write.
 - Automatic portal recovery retries only failures identified before an activation or deactivation write was sent. Ambiguous network timeouts and server responses are never replayed automatically, preventing duplicate privileged-access requests.
 - Follow-on activation requests are submitted once with a future start time and linked to their source request. Their submission state is persisted before the Microsoft write; an ambiguous result is marked unknown and cannot be retried until the user verifies Microsoft PIM.

@@ -32,6 +32,7 @@ Highlights:
 - Policy-aware duration choices plus clear approval, justification, ticket, and active-until details.
 - Requests continue in the background while you close the popup or start unrelated work. Select View requests to see each item, scope, submitted parameters, approval state, and result.
 - Local activity history and optional request-status notifications.
+- Optional troubleshooting in Settings > Diagnostics. Save an encrypted report of the last 24 hours to share privately with the developer.
 - An optional, cancellable background retry when Microsoft temporarily blocks early deactivation.
 - Optional browser-account sync for useful preferences, aliases, favorites, justifications, bundles, usage, and recent activity within Chrome or Edge.
 - Guided Role Access recovery that opens only the Microsoft portal pages needed to refresh access.
@@ -51,6 +52,8 @@ Getting started:
 PIM Groups and Azure Roles follow the same pattern but need their own eligible assignments. Without the corresponding access, a source may be empty or hidden. Choose sources in Settings > Appearance. Settings and appearance can be explored without tenant access, but the extension has no sample roles or built-in demo account. QuickPIM++ cannot create eligibility or bypass Microsoft licensing, MFA, approval, or role policies.
 
 ## Privacy Disclosure
+
+Advanced troubleshooting is off by default. It records encrypted summaries of calls, outcomes and retries for up to 24 hours on this device. Temporary labels link repeated activity across accounts used in the profile. Reports exclude authentication data, names and justifications. They can only be read with the developer’s private key. You choose whether to share a downloaded ZIP. Turning recording off clears the local history.
 
 QuickPIM++ handles authentication tokens, PIM assignment metadata, request identifiers, settings, aliases, favorites, justifications, bundles, activity history, and cached display names only to provide its extension functionality. Tokens use browser session storage. Other bounded convenience data uses local extension storage and, when Browser Sync is enabled, the signed-in browser account's extension sync service. Data is sent only to Microsoft Graph, Azure Management, the browser sync service, and the public GitHub API as described in the privacy policy. No data is sold or sent to a developer-controlled server.
 

@@ -14,6 +14,7 @@ const tenant = "11111111-1111-4111-8111-111111111111", principal = "22222222-222
 const reason = "Resolve the approved access incident for the application team";
 let items: ActivationItem[];
 let consoleIssues: string[];
+let sessionStartedAt: number;
 test.beforeEach(async ({}, info) => {
   consoleIssues = [];
   extensionPath = info.outputPath("instrumented-extension"); profile = info.outputPath("synthetic-profile");
@@ -23,7 +24,7 @@ test.beforeEach(async ({}, info) => {
   const background = path.join(extensionPath, "background.js");
   await writeFile(background, `(${installOfflineMicrosoft.toString()})();\n${await readFile(background, "utf8")}`);
   await launch();
-  items = fixtures(); await seed();
+  items = fixtures(); sessionStartedAt = Date.now(); await seed();
 });
 test.afterEach(async () => {
   const relevantIssues = consoleIssues.filter((text) =>
@@ -55,7 +56,10 @@ function fixtures(): ActivationItem[] {
   ];
 }
 async function seed(restoreOnlyTokens = false) {
-  const now = Date.now();
+  // Replacing fixture items must keep the original session generation. A
+  // second timestamp races startup migration and invalidates the test cache.
+  if (restoreOnlyTokens) sessionStartedAt = Date.now();
+  const now = sessionStartedAt;
   const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
   const token = (aud: string, scp?: string) => `${encode({ alg: "none" })}.${encode({ aud, tid: tenant, oid: principal, preferred_username: "tester@example.invalid", exp: Math.floor(now / 1000) + 3600, ...(scp ? { scp } : {}) })}.signature`;
   const graph = token("https://graph.microsoft.com", "RoleAssignmentSchedule.ReadWrite.Directory PrivilegedAccess.ReadWrite.AzureADGroup");
@@ -324,9 +328,16 @@ test("review: expired disable notices leave history intact and restore keyboard 
   await worker.evaluate(async ({ active, now }) => chrome.storage.local.set({ "quickPimDeactivationRetries.v1": [{ id: "expired-retry", item: active,
     justification: "Incident resolved", ticketInfo: {}, state: "submitted", createdAt: now - 10_000, updatedAt: now - 8_000,
     retryAt: now - 9_000, detail: "Disable request submitted." }] }), { active, now });
-  const page = await popup();
+  // Keep the remaining two seconds of the notice independent of browser startup.
+  const page = await context.newPage();
+  await page.clock.install({ time: new Date(now - 1_000) });
+  await page.clock.pauseAt(new Date(now));
+  await page.goto(`chrome-extension://${extensionId}/popup.html`);
   const dismiss = page.getByRole("region", { name: "Disable retries" }).getByRole("button", { name: "Dismiss", exact: true });
   await dismiss.focus();
+  await expect(dismiss).toBeFocused();
+  await page.clock.fastForward(2_100);
+  await page.clock.resume();
   await expect(page.getByRole("region", { name: "Disable retries" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Settings", exact: true })).toBeFocused();
   const settings = await context.newPage();
@@ -426,6 +437,20 @@ test("real browser restart resumes only never-sent items after original-account 
   expect((await evidence()).harness.writes).toHaveLength(1);
   expect((await evidence()).operations[0].id).toBe(op.id);
   expect((await evidence()).operations[0].waitingForAccess).toBeUndefined();
+});
+
+test("a failed toolbar icon update cannot prevent recovery on restart without opening the popup", async () => {
+  await stageRecovery(preparedRecoveryOperation(), "group-a", "member");
+  await context.close();
+  const background = path.join(extensionPath, "background.js");
+  await writeFile(background, `chrome.action.setIcon = async () => { throw Error("Icon unavailable"); };\n${await readFile(background, "utf8")}`);
+  await launch();
+  await expect.poll(async () => (await evidence()).operations[0]?.waitingForAccess).toBe(true);
+  expect((await evidence()).harness.writes).toHaveLength(0);
+  await seed(true);
+  await release();
+  await expect.poll(async () => (await evidence()).operations[0]?.state).toBe("complete");
+  expect((await evidence()).harness.writes).toHaveLength(1);
 });
 
 test("a tighter policy after browser restart keeps the prepared item unsent", async () => {

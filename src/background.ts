@@ -1,3 +1,7 @@
+import { captureDecisionTrace, traceDecision, traceSubject, traceAccess, traceItem, traceAzureScopes, type DecisionTrace } from "./lib/troubleshootingNetwork";
+import {
+  TRACE_ALARM, expireTroubleshooting, handleTroubleshooting, initializeTroubleshooting, resetTroubleshooting
+} from "./lib/troubleshootingLog";
 import {
   applyActivationRequirements,
   buildActivationValidationRequest,
@@ -386,6 +390,7 @@ chrome.webRequest.onSendHeaders.addListener(
   REQUEST_HEADER_OPTIONS
 );
 
+const troubleshootingReady = initializeTroubleshooting().catch(() => undefined);
 runBestEffort(initializeBackgroundRuntime());
 
 chrome.runtime.onInstalled?.addListener((details) => {
@@ -454,7 +459,9 @@ chrome.permissions?.onRemoved?.addListener(notificationPermissionRemoved);
 
 chrome.alarms?.onAlarm?.addListener((alarm) => {
   if (extensionResetInProgress) return;
-  if (alarm.name === "quickpim-request-recovery") {
+  if (alarm.name === TRACE_ALARM) {
+    runBestEffort(expireTroubleshooting());
+  } else if (alarm.name === "quickpim-request-recovery") {
     runBestEffort(runIfExtensionEnabled(reconcilePendingRequestOperations));
   } else if (alarm.name === DEACTIVATION_RETRY_ALARM) {
     runBestEffort(runIfExtensionEnabled(runDeactivationRetryMaintenance));
@@ -540,6 +547,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
+  if (message?.action === "troubleshooting") {
+    runIfExtensionEnabled<unknown>(() => handleTroubleshooting(message, sender, async () => buildTokenStatus(await getStoredTokens())), true)
+      .then(data => sendResponse({ success: true, data }))
+      .catch(() => sendResponse({ success: false, error: "Troubleshooting operation unavailable." }));
+    return true;
+  }
   let validatedMessage: ReturnType<typeof validateQuickPimMessage>;
   try {
     validatedMessage = validateQuickPimMessage(message);
@@ -564,6 +577,7 @@ async function getDistributionInfo(): Promise<ExtensionDistributionInfo> {
 
 async function runIfExtensionEnabled<T>(operation: () => T | Promise<T>, rejectWhenBlocked = false): Promise<T | undefined> {
   const distribution = await getDistributionInfo();
+  await troubleshootingReady;
   if (distribution.blockedInEdge) {
     if (rejectWhenBlocked) {
       throw new Error("This Chrome Web Store copy of QuickPIM++ is disabled in Microsoft Edge. Install the Microsoft Edge Add-ons edition.");
@@ -597,7 +611,13 @@ async function initializeEnabledBackgroundServices(runPreRefresh = false): Promi
     await applyDistributionActionIcon(distribution);
     return;
   }
-  await applyDistributionActionIcon(distribution);
+  // Edge can reject icon setup while restoring an extension. In particular,
+  // access may already have returned before the reset check completed. Don't
+  // let a cosmetic failure prevent the startup reconciliation pass.
+  const report = captureDecisionTrace();
+  void applyDistributionActionIcon(distribution).catch(() => {
+    report(() => traceDecision({ operation: "toolbarIcon", outcome: "failed" }));
+  });
   await Promise.all([
     initializeBackgroundRefresh(),
     initializeRequestTracking(),
@@ -614,7 +634,8 @@ async function initializeBackgroundRuntime(runPreRefresh = false): Promise<void>
   extensionResetInProgress = true;
   let resumedReset = false;
   try {
-    resumedReset = await resumePendingExtensionReset(chrome.storage.local, chrome.storage.session);
+    resumedReset = await resumePendingExtensionReset(chrome.storage.local, chrome.storage.session,
+      () => resetTroubleshooting().catch(() => undefined));
   } finally {
     extensionResetInProgress = false;
   }
@@ -625,6 +646,7 @@ async function initializeBackgroundRuntime(runPreRefresh = false): Promise<void>
       chrome.action?.setBadgeText?.({ text: "" })
     ]);
   }
+  await troubleshootingReady;
   await initializeEnabledBackgroundServices(runPreRefresh);
 }
 
@@ -824,6 +846,7 @@ async function performTrackedRequestMaintenance(
   requestIds: string[] | undefined,
   force: boolean
 ): Promise<TrackedPimRequestStore> {
+  const report = captureDecisionTrace();
   const now = Date.now();
   const [initialStore, settings] = await Promise.all([loadTrackedRequests(), loadSettings()]);
   const forcedIds = force
@@ -871,6 +894,11 @@ async function performTrackedRequestMaintenance(
     }, now), now))
     : initialStore;
   const notifiedStore = await notifyTrackedRequestChanges(initialStore, updatedStore, settings, now);
+  if (updates.size) report(() => {
+    for (const request of notifiedStore.requests) {
+      if (updates.has(request.id)) traceItem(request, "tracking", request.status);
+    }
+  });
   const invalidationTargets = getTrackedRequestActiveCacheInvalidationTargets(initialStore, notifiedStore);
   await Promise.all([
     updateTrackedRequestBadge(notifiedStore),
@@ -893,7 +921,7 @@ async function pollDirectoryTrackedRequests(
 
   try {
     const fetchOne = (request: TrackedPimRequest) => fetchJson<Record<string, unknown>>(
-      graphApiUrl(`/v1.0/roleManagement/directory/roleAssignmentScheduleRequests/${encodePathSegment(request.requestId)}`), token
+      graphApiUrl(`/v1.0/roleManagement/directory/roleAssignmentScheduleRequests/${encodePathSegment(request.requestId)}`), token, undefined, request
     );
     const payloads = await readGraphTrackingPayloads(trackable, fetchOne, () => fetchAllPages<Record<string, unknown>>(
       graphApiUrl("/v1.0/roleManagement/directory/roleAssignmentScheduleRequests/filterByCurrentUser(on='principal')"),
@@ -932,7 +960,7 @@ async function pollPimGroupTrackedRequests(
     try {
       const filter = new URLSearchParams({ "$filter": `principalId eq '${escapeODataString(principalId)}'` });
       const fetchOne = (request: TrackedPimRequest) => fetchJson<Record<string, unknown>>(
-        graphApiUrl(`/v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleRequests/${encodePathSegment(request.requestId)}`), token
+        graphApiUrl(`/v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleRequests/${encodePathSegment(request.requestId)}`), token, undefined, request
       );
       const payloads = await readGraphTrackingPayloads(principalRequests, fetchOne, () => fetchAllPages<Record<string, unknown>>(
         graphApiUrl(`/v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleRequests?${filter.toString()}`),
@@ -968,7 +996,7 @@ async function pollAzureTrackedRequests(
       const endpoint = azureManagementUrl(
         `${scope}/providers/Microsoft.Authorization/roleAssignmentScheduleRequests/${encodePathSegment(request.requestId)}?api-version=2020-10-01`
       );
-      const payload = await fetchJson<Record<string, unknown>>(endpoint, token);
+      const payload = await fetchJson<Record<string, unknown>>(endpoint, token, undefined, request);
       updates.set(request.id, updateTrackedRequestFromPayload(request, payload, now));
     } catch (error) {
       updates.set(request.id, markTrackedRequestCheckFailure(request, error, now));
@@ -988,7 +1016,9 @@ async function pollAzureTrackedRequests(
   }
   await mapWithConcurrency([...byScope.values()], REQUEST_TRACKING_AZURE_CONCURRENCY, async ({ scope, requests }) => {
     await reconcileRequestsWithActiveAssignments(requests, updates, now, token, async () => {
-      const result = await getActiveAzureRolesForScopes(token, [{ scope, displayName: scope }], undefined, false);
+      const result = await getActiveAzureRolesForScopes(
+        token, [{ scope, displayName: scope }], undefined, false, requests.length === 1 ? requests[0] : undefined
+      );
       return returnOrThrowPartialAzureData(result, [], "active Azure roles");
     });
   });
@@ -1020,7 +1050,7 @@ async function reconcileRequestsWithActiveAssignments(
   }
 }
 
-async function reconcileDiscoveredActiveAssignments(items: ActivationItem[]): Promise<void> {
+async function reconcileDiscoveredActiveAssignments(items: ActivationItem[], report: DecisionTrace): Promise<void> {
   if (!items.some((item) => item.status === "active" && item.activeAssignmentType === "activated")) return;
   const change = await runWithTrackedRequestMutationLock(async () => {
     const previous = await loadTrackedRequests();
@@ -1038,6 +1068,9 @@ async function reconcileDiscoveredActiveAssignments(items: ActivationItem[]): Pr
     return { previous, next, now };
   });
   if (!change) return;
+  report(() => change.next.requests.forEach((request, index) => {
+    if (request.status !== change.previous.requests[index].status) traceItem(request, "tracking", request.status);
+  }));
   const settings = await loadSettings();
   const store = await notifyTrackedRequestChanges(change.previous, change.next, settings, change.now);
   await Promise.all([updateTrackedRequestBadge(store), scheduleTrackedRequestMaintenance(store, settings)]);
@@ -1068,7 +1101,7 @@ async function refreshApprovalStatus(item: ActivationItem, requestId: string): P
     throw new Error("The approval request is no longer available.");
   }
 
-  const requestRead = await fetchJson<Record<string, unknown>>(getApprovalRequestUrl(item, requestId), token)
+  const requestRead = await fetchJson<Record<string, unknown>>(getApprovalRequestUrl(item, requestId), token, undefined, item)
     .then((payload) => ({ payload, error: undefined }), (error: unknown) => ({ payload: undefined, error }));
   const payload = requestRead.payload;
   const rawStatus = payload && (typeof payload.status === "string" ? payload.status
@@ -1168,7 +1201,7 @@ async function getApprovalAssignmentInstances(item: ActivationItem, token: strin
   if (item.type === "pimGroup") {
     const filter = new URLSearchParams({ "$filter": `groupId eq '${escapeODataString(item.groupId)}'` });
     return getActivePimGroupInstanceItems(await fetchAllPages<PimGroupApi>(
-      graphApiUrl(`/v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleInstances?${filter}`), token
+      graphApiUrl(`/v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleInstances?${filter}`), token, undefined, item
     ), {}, {});
   }
   if (item.type === "directoryRole") {
@@ -1176,11 +1209,11 @@ async function getApprovalAssignmentInstances(item: ActivationItem, token: strin
       "$filter": `principalId eq '${escapeODataString(item.principalId)}' and roleDefinitionId eq '${escapeODataString(item.roleDefinitionId)}' and directoryScopeId eq '${escapeODataString(item.directoryScopeId)}'`
     });
     return getDirectoryRoleActiveInstanceItems(await fetchAllPages<DirectoryRoleApi>(
-      graphApiUrl(`/v1.0/roleManagement/directory/roleAssignmentScheduleInstances?${filter}`), token
+      graphApiUrl(`/v1.0/roleManagement/directory/roleAssignmentScheduleInstances?${filter}`), token, undefined, item
     ), {}, {});
   }
   const scope = { scope: getSafeTrackedAzureScope(item.scope), displayName: item.scopeLabel };
-  return (await getActiveAzureRolesForScopes(token, [scope], undefined, false)).items;
+  return (await getActiveAzureRolesForScopes(token, [scope], undefined, false, item)).items;
 }
 
 function markRequestsWaitingForMatchingToken(
@@ -1194,6 +1227,7 @@ function markRequestsWaitingForMatchingToken(
     if (token && trackedRequestMatchesValidatedToken(request, token, now)) {
       trackable.push(request);
     } else {
+      traceItem(request, "tracking", token ? "needsPortalRefresh" : "missingToken");
       updates.set(request.id, markTrackedRequestCheckFailure(
         request,
         "Waiting for matching Microsoft portal access.",
@@ -1738,7 +1772,13 @@ async function handleMessage(message: ReturnType<typeof validateQuickPimMessage>
     case "refreshTrackedRequests":
       return runTrackedRequestMaintenance(message.requestIds, true);
     case "refreshApprovalStatus": {
+      const report = captureDecisionTrace();
+      traceItem(message.item, "approval", "started");
       const check = refreshApprovalStatus(message.item, message.requestId);
+      void check.then(
+        (result) => report(() => traceItem(message.item, "approval", result.status)),
+        () => report(() => traceItem(message.item, "approval", "statusUnavailable"))
+      );
       runBestEffort(check);
       return check;
     }
@@ -1871,6 +1911,7 @@ async function resetAllExtensionData(): Promise<void> {
   let resetCompleted = false;
   try {
     await resetExtensionData({
+      resetTroubleshooting,
       loadRequestOperations,
       hasInFlightTasks: () => Boolean(
         bestEffortTasks.size
@@ -2634,6 +2675,7 @@ async function executeWithPortalAccessRecovery(
   operation: "activation" | "deactivation",
   execute: (items: ActivationItem[]) => Promise<ActivationResponse>
 ): Promise<ActivationResponse> {
+  const report = captureDecisionTrace();
   const initialResponse = await execute(items);
   const recoveryTargets = getAccessRecoveryTargets(initialResponse);
   if (!recoveryTargets.length) {
@@ -2651,11 +2693,17 @@ async function executeWithPortalAccessRecovery(
     return initialResponse;
   }
 
+  report(() => {
+    for (const item of retryItems) traceItem(item, "recovery", "started");
+  });
   const recovery = await recoverPortalAccessForRequest(
     recoveryTargets,
     getFreshAccessRecoveryTargets(initialResponse),
     getClaimsChallengeRecoveryTargets(initialResponse)
   );
+  report(() => {
+    for (const item of retryItems) traceItem(item, "recovery", recovery.ready ? "retry" : "failed");
+  });
   if (!recovery.ready) {
     return replaceAccessRecoveryErrors(
       initialResponse,
@@ -2836,11 +2884,18 @@ function refreshPortalTokensFromOpenTabs(
   options: { scheduleVerification?: boolean } = {}
 ): Promise<PortalTokenRefreshResult> {
   if (portalTokenRefreshInFlight) {
+    traceDecision({ operation: "portalScan", outcome: "joined" });
     return portalTokenRefreshInFlight;
   }
 
   const refresh = (async (): Promise<PortalTokenRefreshResult> => {
+    const report = captureDecisionTrace();
+    traceDecision({ operation: "portalScan", outcome: "started" });
     const scanResult = await scanOpenEntraTabs(chrome.tabs);
+    report(() => traceDecision({
+      operation: "portalScan", count: scanResult.tabsScanned, failed: scanResult.failedTabs,
+      outcome: scanResult.captured.length ? "changed" : scanResult.failedTabs ? "failed" : "unchanged"
+    }));
     await recordPortalTokenScanDiagnostic(scanResult).catch(() => undefined);
     const tokenStatus = await getTokenStatus();
     if (options.scheduleVerification !== false) {
@@ -2963,6 +3018,7 @@ function getPortalRecoveryApis(): PortalRecoveryApis {
 
 async function openManagedPortalRecoveryTabs(targets: AccessSetupTarget[]) {
   const apis = getPortalRecoveryApis();
+  for (const target of targets) traceDecision({ operation: "recovery", outcome: "started", target });
   try {
     return await openPortalRecoveryTabsAndReconcile(targets, getTokenStatus, apis);
   } finally {
@@ -3050,6 +3106,7 @@ async function closeVerifiedRecoveryTabs(
   requestedTargets?: AccessSetupTarget[],
   expectedJourneyCreatedAt?: number
 ): Promise<AccessSetupTarget[]> {
+  const report = captureDecisionTrace();
   const apis = getPortalRecoveryApis();
   const journeyCreatedAt = expectedJourneyCreatedAt
     ?? await getPortalRecoveryJourneyCreatedAt(apis);
@@ -3063,6 +3120,9 @@ async function closeVerifiedRecoveryTabs(
     targets,
     journeyCreatedAt
   });
+  for (const target of targets) {
+    report(() => traceDecision({ operation: "recovery", outcome: verifiedTargets.includes(target) ? "verified" : "waiting", target }));
+  }
   if (!verifiedTargets.length) return [];
   return closePortalRecoveryTabsForTargets(verifiedTargets, apis, journeyCreatedAt);
 }
@@ -3097,6 +3157,7 @@ async function runPortalRecoveryVerification(): Promise<void> {
 }
 
 async function performPortalRecoveryVerification(): Promise<void> {
+  const report = captureDecisionTrace();
   const apis = getPortalRecoveryApis();
   let journeyCreatedAt = await getPortalRecoveryJourneyCreatedAt(apis);
   if (journeyCreatedAt === undefined) {
@@ -3134,6 +3195,13 @@ async function performPortalRecoveryVerification(): Promise<void> {
   const verificationTargets = status.managedTargets.filter((target) =>
     enabledTargets.has(target) && hasRequiredPortalToken(target, scannedTokens)
   );
+  for (const target of status.managedTargets) {
+    if (status.interactionTargets.includes(target)) {
+      report(() => traceDecision({ operation: "recovery", outcome: "interactionRequired", target }));
+    } else if (!verificationTargets.includes(target)) {
+      report(() => traceDecision({ operation: "recovery", outcome: "missingToken", target }));
+    }
+  }
   if (verificationTargets.length) {
     // A changed Graph session or a slow Azure read must not hold back a
     // different source that has already verified both of its endpoints.
@@ -3241,16 +3309,19 @@ async function storeCapturedToken(
   timestamp = Date.now(),
   options: { allowIdentityChange?: boolean } = { allowIdentityChange: true }
 ): Promise<boolean> {
+  const report = captureDecisionTrace();
   const validation = validateCapturedToken(token, tokenKind, timestamp);
   if (!validation.ok) {
     return false;
   }
   await getStoredTokens();
-  return updateStoredTokensInSession((storedTokens) => {
+  let switchedAccount = false;
+  const updated = await updateStoredTokensInSession((storedTokens) => {
     const identityChanged = hasStoredTokenForAnotherIdentity(storedTokens, validation.decoded, timestamp);
     if (identityChanged && options.allowIdentityChange === false) {
       return { result: false };
     }
+    switchedAccount = identityChanged;
     const tokens = identityChanged ? {} : storedTokens;
     const remove = identityChanged ? TOKEN_STORAGE_KEYS : undefined;
 
@@ -3281,6 +3352,13 @@ async function storeCapturedToken(
       result: true
     };
   });
+  if (updated) report(() => {
+    traceDecision({
+      operation: tokenKind === "graph" ? "graphSession" : "azureSession",
+      outcome: switchedAccount ? "accountChanged" : "changed"
+    }, traceSubject(() => getTokenIdentity(validation.decoded)));
+  });
+  return updated;
 }
 
 function hasStoredTokenForAnotherIdentity(
@@ -3509,6 +3587,7 @@ async function getActivationItems(targets: AccessSetupTarget[] = ["directoryRole
 }
 
 async function getActiveItems(targets: AccessSetupTarget[] = ["directoryRole", "azureRole", "pimGroup"]): Promise<{ items: ActivationItem[]; errors: string[]; diagnostics: AccessDiagnostic[] }> {
+  const report = captureDecisionTrace();
   const tokens = await getStoredTokens();
   const fetchers: Record<AccessSetupTarget, () => Promise<{ items: ActivationItem[]; error?: string; diagnostic: AccessDiagnostic }>> = {
     directoryRole: () => fetchItemGroup("directoryRole", "graph", getGraphTokenForTarget(tokens, "directoryRole"), getActiveDirectoryRoles, "active"),
@@ -3516,7 +3595,7 @@ async function getActiveItems(targets: AccessSetupTarget[] = ["directoryRole", "
     pimGroup: () => fetchItemGroup("pimGroup", "graph", getGraphTokenForTarget(tokens, "pimGroup"), getActivePimGroups, "active")
   };
   const results = await Promise.all(targets.map((target) => fetchers[target]()));
-  await reconcileDiscoveredActiveAssignments(results.flatMap((result) => result.items)).catch(() => undefined);
+  await reconcileDiscoveredActiveAssignments(results.flatMap((result) => result.items), report).catch(() => undefined);
 
   return {
     items: dedupeItems(results.flatMap((result) => result.items)),
@@ -3571,7 +3650,10 @@ async function getActivationSnapshot(
     const id = JSON.stringify([target, token, key, detail, refresh, plan.eligible, plan.active,
       cache?.eligibleByTarget?.[target]?.refreshStartedAt, cache?.activeByTarget?.[target]?.refreshStartedAt]);
     const existing = sourceReads.get(id);
-    if (existing) return existing;
+    if (existing) {
+      traceDecision({ operation: "refresh", outcome: "joined", target });
+      return existing;
+    }
     const reading = refreshSource(target, tokens, key, plan, detail, Boolean(refresh)).finally(() => sourceReads.delete(id));
     sourceReads.set(id, reading);
     return reading;
@@ -3594,13 +3676,17 @@ async function refreshSource(
   detail: "core" | "full",
   persist: boolean
 ): Promise<SourceRefresh> {
+  const report = captureDecisionTrace();
   const startedAt = Date.now();
   const revision = { startedAt, eligible: plan.eligible, active: plan.active };
   const token = target === "azureRole" ? tokens.azureManagementToken : getGraphTokenForTarget(tokens, target);
+  const subject = token ? accountSubject(token) : undefined;
   let result: TargetSnapshotResult;
   if (!plan.eligible && !plan.active) {
+    traceDecision({ operation: "refresh", outcome: "cached", target }, subject);
     return { target, revision, eligible: plan.cachedEligible!, active: plan.cachedActive! };
   }
+  traceDecision({ operation: "refresh", outcome: "started", target }, subject);
   try {
     if (!token) throw new Error(target === "azureRole" ? "Azure Management token is missing." : "Graph token is missing.");
     const fetcher = {
@@ -3633,9 +3719,14 @@ async function refreshSource(
       return { ...item, activationPolicyState: known.activationPolicyState, activationRequirements: known.activationRequirements };
     });
   }
+  report(() => {
+    traceAccess(target, "eligible", result.eligible, !plan.eligible, subject);
+    traceAccess(target, "active", result.active, !plan.active, subject);
+  });
   if (persist) {
     // Don't recreate another user's cache if they switched or signed out during a read.
     if (buildTargetCacheKey(await getTokenStatus(), target) !== cacheKey) {
+      report(() => traceDecision({ operation: "refresh", outcome: "stale", target }, subject));
       throw new Error("Access changed during refresh. Refresh again with the current account.");
     }
     await saveTargetRefresh(target, cacheKey, startedAt, {
@@ -3654,7 +3745,7 @@ async function refreshSource(
       }
     }
   }
-  if (plan.active) await reconcileDiscoveredActiveAssignments(result.active.items).catch(() => undefined);
+  if (plan.active) await reconcileDiscoveredActiveAssignments(result.active.items, report).catch(() => undefined);
   return { ...result, revision };
 }
 
@@ -3687,6 +3778,7 @@ async function readRefreshedPolicies(items: ActivationItem[], startedAt: number)
 async function refreshPolicies(
   items: ActivationItem[], tokens: StoredTokens, startedAt: number, cacheKey: string
 ): Promise<void> {
+  const report = captureDecisionTrace();
   const target = items[0].type;
   let enriched: ActivationItem[] = [];
   let error = "";
@@ -3697,6 +3789,10 @@ async function refreshPolicies(
   } catch (cause) {
     error = sanitizeErrorMessage(cause);
   }
+  report(() => traceDecision({
+    operation: "policy", target, count: items.length,
+    outcome: error ? enriched.length ? "partial" : classifyAccessFailure(error) : "success"
+  }, items.length === 1 ? traceSubject(items[0]) : undefined));
   await saveRefreshedPolicies(target, cacheKey, startedAt, enriched, {
     target,
     operation: "policy",
@@ -3804,8 +3900,10 @@ async function fetchItemGroup(
   operation: "eligible" | "active",
   signal?: AbortSignal
 ): Promise<{ items: ActivationItem[]; error?: string; diagnostic: AccessDiagnostic }> {
+  const report = captureDecisionTrace();
   const checkedAt = new Date().toISOString();
   if (!token) {
+    traceDecision({ operation, target, outcome: "missingToken" });
     return {
       items: [],
       error: tokenKind === "graph" ? "Graph token is missing." : "Azure Management token is missing.",
@@ -3823,6 +3921,7 @@ async function fetchItemGroup(
 
   try {
     const items = attachTenantIdentity(await fetcher(token, signal), token);
+    report(() => traceDecision({ operation, target, outcome: "success", count: items.length }, accountSubject(token)));
     return {
       items,
       diagnostic: {
@@ -3838,6 +3937,7 @@ async function fetchItemGroup(
     const partialItems = error instanceof PartialActivationDataError
       ? attachTenantIdentity(error.items, token)
       : [];
+    report(() => traceDecision({ operation, target, outcome: classifyAccessFailure(sanitized), count: partialItems.length }, accountSubject(token)));
     return {
       items: partialItems,
       error: sanitized,
@@ -4339,11 +4439,15 @@ async function getPimGroupPolicyRequirementsBestEffort(
 }
 
 async function getGroupInfos(graphToken: string, groupIds: string[], signal?: AbortSignal): Promise<Record<string, GroupInfo>> {
+  const report = captureDecisionTrace();
   const groupUrl = (id: string) => `/groups/${encodePathSegment(id)}?$select=id,displayName,description,mail`;
   const scope = (id: string) => ({ token: graphToken, url: graphApiUrl(`/v1.0${groupUrl(id)}`) });
   const ids = [...new Set(groupIds.filter(Boolean))];
   const delayed = await mapWithConcurrency(ids, GRAPH_BATCH_REQUEST_LIMIT, (id) => readBackoffMs(scope(id)));
   const uniqueIds = ids.filter((_, index) => !delayed[index]);
+  if (ids.length > uniqueIds.length) {
+    report(() => traceDecision({ operation: "groups", target: "pimGroup", outcome: "cooldown", count: ids.length - uniqueIds.length }));
+  }
   const entries = await mapWithConcurrency(
     chunkItems(uniqueIds, GRAPH_BATCH_REQUEST_LIMIT),
     3,
@@ -4369,14 +4473,19 @@ async function getGroupInfos(graphToken: string, groupIds: string[], signal?: Ab
             try {
               const error = new MicrosoftApiError("Group metadata temporarily unavailable.", item.status, undefined, retryAfter);
               await rememberReadBackoff(error, scope(groupId));
+              const subject = accountSubject(graphToken);
               const retried = await retryFailedRead(
                 error,
                 () => fetchJsonOnce<GroupInfo>(
                   scope(groupId).url,
                   graphToken,
-                  signal
+                  signal,
+                  subject
                 ),
-                signal
+                signal,
+                scope(groupId).url,
+                subject,
+                report
               );
               if (retried.id) return [groupId, retried] as const;
             } catch {
@@ -4430,6 +4539,7 @@ async function getAzureRolesForScopes(
   includePolicies = true,
   signal?: AbortSignal
 ): Promise<AzureRoleLoadResult> {
+  const report = captureDecisionTrace();
   const roleGroups = await mapWithConcurrencySettled(
     scopes,
     4,
@@ -4445,6 +4555,7 @@ async function getAzureRolesForScopes(
     }
   );
 
+  report(() => traceAzureScopes("eligibleScopes", roleGroups));
   assertAtLeastOneAzureScopeSucceeded(roleGroups, "eligible Azure roles");
   const items = dedupeItems(roleGroups.flatMap((group) => (group.status === "fulfilled" ? group.value : [])));
   const itemsWithPolicies = includePolicies ? await applyAzureRolePolicyRequirements(items, azureManagementToken, signal) : items;
@@ -4497,6 +4608,7 @@ async function getSubscriptions(token: string, signal?: AbortSignal): Promise<Ar
 }
 
 async function getAzureRoleScopes(token: string, signal?: AbortSignal): Promise<AzureRoleScopeResult> {
+  const report = captureDecisionTrace();
   const [subscriptions, managementGroups] = await Promise.allSettled([
     getSubscriptions(token, signal),
     fetchAllPages<AzureManagementGroupApi>(
@@ -4505,6 +4617,7 @@ async function getAzureRoleScopes(token: string, signal?: AbortSignal): Promise<
       signal
     )
   ]);
+  report(() => traceAzureScopes("discovery", [subscriptions, managementGroups]));
   if (subscriptions.status === "rejected" && managementGroups.status === "rejected") {
     throw new Error(`Unable to enumerate Azure scopes. ${sanitizeErrorMessage(subscriptions.reason)}`.trim());
   }
@@ -4582,8 +4695,10 @@ async function getActiveAzureRolesForScopes(
   azureManagementToken: string,
   scopes: AzureRoleScope[],
   signal?: AbortSignal,
-  enrichRoleDefinitions = true
+  enrichRoleDefinitions = true,
+  checking?: ActivationItem | TrackedPimRequest
 ): Promise<AzureRoleLoadResult> {
+  const report = captureDecisionTrace();
   const now = Date.now();
   const roleGroups = await mapWithConcurrencySettled(
     scopes,
@@ -4594,7 +4709,8 @@ async function getActiveAzureRolesForScopes(
           `${scope.scope}/providers/Microsoft.Authorization/roleAssignmentScheduleInstances?api-version=2020-10-01&$filter=asTarget()`
         ),
         azureManagementToken,
-        signal
+        signal,
+        checking
       );
       return roles
         .map((role) => ({
@@ -4621,6 +4737,7 @@ async function getActiveAzureRolesForScopes(
     }
   );
 
+  report(() => traceAzureScopes("activeScopes", roleGroups));
   assertAtLeastOneAzureScopeSucceeded(roleGroups, "active Azure roles");
   const items = roleGroups.flatMap((group) => group.status === "fulfilled" ? group.value : []);
   return {
@@ -4788,6 +4905,7 @@ async function activateItems(
   bundleName?: string,
   options: ActivationSubmissionOptions = {}
 ): Promise<ActivationResponse> {
+  const report = captureDecisionTrace();
   if (!items.length) {
     throw new Error("Select at least one item to activate.");
   }
@@ -4839,7 +4957,7 @@ async function activateItems(
           if (!token) {
             throw createPortalAccessRequiredError(item, request.tokenKind, "activation");
           }
-          assertRequestTokenReady(item, token, request.tokenKind, "activation");
+          assertRequestTokenReady(item, token, request.tokenKind, "activation", report);
           assertTokenCanActivate(item, token, request.tokenKind);
 
           const validationRequest = buildActivationValidationRequest(item, durationHours, justification.trim(), ticketInfo, startDateTime);
@@ -4849,7 +4967,7 @@ async function activateItems(
 
           const data = await runWithActivationPreflight(
             item,
-            validationRequest ? () => sendActivationRequest(validationRequest, token) : undefined,
+            validationRequest ? () => sendActivationRequest(validationRequest, token, item, "validation") : undefined,
             async () => {
               if (options.operationId) {
                 await updateRequestOperationItem(options.operationId, item.id, {
@@ -4858,7 +4976,7 @@ async function activateItems(
                 });
               }
               actualWriteStarted = true;
-              return sendActivationRequest(request, token);
+              return sendActivationRequest(request, token, item, "activate");
             }
           );
           const requestId = getResponseIdentifier(data.payload, request, data.location);
@@ -4901,6 +5019,7 @@ async function activateItems(
           const trackingStored = trackedRequest
             ? await persistTrackedSubmissionsBestEffort([trackedRequest])
             : false;
+          report(() => traceItem(item, "activate", trackedRequest?.status ?? "submitted"));
           if (options.operationId) {
             await updateRequestOperationItem(options.operationId, item.id, {
               state: trackingStored ? "tracking" : "accepted",
@@ -4928,6 +5047,8 @@ async function activateItems(
         const accessRecoveryTarget = getPortalAccessRecoveryTarget(error, item);
         const detail = sanitizeErrorMessage(error);
         const outcomeUnknown = microsoftAccepted || (actualWriteStarted && isAmbiguousMicrosoftWriteFailure(detail, Boolean(accessRecoveryTarget)));
+        report(() => traceItem(item, "activate", outcomeUnknown ? "uncertain"
+          : error instanceof PortalAccessRequiredError ? "needsPortalRefresh" : classifyAccessFailure(detail)));
         const result: ActivationResult = {
           itemId: item.id,
           itemName: item.displayName,
@@ -4964,7 +5085,9 @@ async function activateItems(
   };
 }
 
-async function sendActivationRequest(request: ActivationRequest, token: string): Promise<ActivationWriteResponse> {
+async function sendActivationRequest(
+  request: ActivationRequest, token: string, item: ActivationItem, write: "activate" | "deactivate" | "validation"
+): Promise<ActivationWriteResponse> {
   return fetchMicrosoftApi(request.endpoint, {
     method: request.method,
     headers: {
@@ -4975,7 +5098,7 @@ async function sendActivationRequest(request: ActivationRequest, token: string):
   }, MICROSOFT_API_WRITE_TIMEOUT_MS, async (response) => {
     if (!response.ok) throw await readMicrosoftApiError(response);
     return { payload: await safeJson(response), location: getAllowedResponseLocation(response) };
-  });
+  }, undefined, fetch, { subject: traceSubject(item), write });
 }
 
 async function deactivateItems(
@@ -4984,6 +5107,7 @@ async function deactivateItems(
   ticketInfo: TicketInfo,
   options: ActivationSubmissionOptions = {}
 ): Promise<ActivationResponse> {
+  const report = captureDecisionTrace();
   if (!items.length) {
     throw new Error("Select at least one active item to deactivate.");
   }
@@ -5005,7 +5129,7 @@ async function deactivateItems(
           if (!token) {
             throw createPortalAccessRequiredError(item, request.tokenKind, "deactivation");
           }
-          assertRequestTokenReady(item, token, request.tokenKind, "deactivation");
+          assertRequestTokenReady(item, token, request.tokenKind, "deactivation", report);
           assertTokenCanActivate(item, token, request.tokenKind, "deactivation");
           if (options.operationId) {
             await updateRequestOperationItem(options.operationId, item.id, {
@@ -5014,7 +5138,7 @@ async function deactivateItems(
             });
           }
           actualWriteStarted = true;
-          const data = await sendActivationRequest(request, token);
+          const data = await sendActivationRequest(request, token, item, "deactivate");
           const requestId = getResponseIdentifier(data.payload, request, data.location);
           microsoftAccepted = true;
           acceptedRequestId = requestId;
@@ -5051,6 +5175,7 @@ async function deactivateItems(
           const trackingStored = trackedRequest
             ? await persistTrackedSubmissionsBestEffort([trackedRequest])
             : false;
+          report(() => traceItem(item, "deactivate", trackedRequest?.status ?? "submitted"));
           if (options.operationId) {
             await updateRequestOperationItem(options.operationId, item.id, {
               state: trackingStored ? "tracking" : "accepted",
@@ -5080,12 +5205,15 @@ async function deactivateItems(
         if (!microsoftAccepted && !options.suppressDeactivationRetryOffer
           && error instanceof MicrosoftApiError && [400, 409].includes(error.status)
           && isMinimumActiveDurationMessage(error.message)) {
+          report(() => traceItem(item, "deactivate", "minimumDuration"));
           const request = buildDeactivationRequest(item, justification.trim(), ticketInfo);
           const token = getTokenForActivation(tokens, item, request.tokenKind);
           const tenantId = token ? getTokenTenantId(token) : undefined;
           if (tenantId) await offerDeactivationRetry({ ...item, tenantId }, justification.trim(), ticketInfo).catch(() => undefined);
         }
         const outcomeUnknown = microsoftAccepted || (actualWriteStarted && isAmbiguousMicrosoftWriteFailure(detail, Boolean(accessRecoveryTarget)));
+        report(() => traceItem(item, "deactivate", outcomeUnknown ? "uncertain"
+          : error instanceof PortalAccessRequiredError ? "needsPortalRefresh" : classifyAccessFailure(detail)));
         const result: ActivationResult = {
           itemId: item.id,
           itemName: item.displayName,
@@ -5145,7 +5273,8 @@ function assertRequestTokenReady(
   item: ActivationItem,
   token: string,
   tokenKind: TokenKind,
-  operation: "activation" | "deactivation"
+  operation: "activation" | "deactivation",
+  report = captureDecisionTrace()
 ): void {
   const validation = validateCapturedToken(
     token,
@@ -5158,10 +5287,12 @@ function assertRequestTokenReady(
 
   const principalId = validation.decoded.oid;
   if (typeof principalId !== "string" || principalId.toLowerCase() !== item.principalId.toLowerCase()) {
+    report(() => traceItem(item, "recovery", "accountMismatch"));
     throw new Error("The selected role belongs to another signed-in account. Refresh role data before retrying.");
   }
   const tenantId = validation.decoded.tid;
   if (!item.tenantId || typeof tenantId !== "string" || tenantId.toLowerCase() !== item.tenantId.toLowerCase()) {
+    report(() => traceItem(item, "recovery", "accountMismatch"));
     throw new Error("The selected role belongs to another Microsoft tenant. Refresh role data before retrying.");
   }
 }
@@ -5214,22 +5345,34 @@ function getTokenForActivation(tokens: StoredTokens, item: ActivationItem, token
   return getGraphTokenForTarget(tokens, "directoryRole");
 }
 
-async function fetchAllPages<T>(url: string, token: string, signal?: AbortSignal): Promise<T[]> {
+function accountSubject(token: string) {
+  // Decode only with consent. Do not retain tokens or build a lookup table.
+  return traceSubject(() => getTokenIdentity(decodeToken(token) ?? {}));
+}
+
+async function fetchAllPages<T>(
+  url: string, token: string, signal?: AbortSignal, item?: ActivationItem | TrackedPimRequest
+): Promise<T[]> {
   const tokenKind = getAllowedTokenKindForUrl(url);
   if (!tokenKind) {
     throw new Error("API URL is not allowed.");
   }
   return collectPaginatedValues(url, async (nextUrl) => {
     assertAllowedApiUrl(nextUrl, tokenKind);
-    return fetchJson(nextUrl, token, signal);
+    return fetchJson(nextUrl, token, signal, item);
   });
 }
 
-async function fetchJson<T>(url: string, token: string, signal?: AbortSignal): Promise<T> {
-  return readWithBackoff({ url, token }, () => fetchJsonOnce<T>(url, token, signal), signal);
+async function fetchJson<T>(
+  url: string, token: string, signal?: AbortSignal, item?: ActivationItem | TrackedPimRequest
+): Promise<T> {
+  const subject = item ? traceSubject(item) : accountSubject(token);
+  return readWithBackoff({ url, token, subject }, () => fetchJsonOnce<T>(url, token, signal, subject), signal);
 }
 
-async function fetchJsonOnce<T>(url: string, token: string, signal?: AbortSignal): Promise<T> {
+async function fetchJsonOnce<T>(
+  url: string, token: string, signal?: AbortSignal, subject?: ReturnType<typeof traceSubject>
+): Promise<T> {
   assertAllowedApiUrl(url);
   return fetchMicrosoftApi(url, {
     headers: {
@@ -5244,7 +5387,7 @@ async function fetchJsonOnce<T>(url: string, token: string, signal?: AbortSignal
       throw error;
     }
     return (await response.json()) as T;
-  }, signal);
+  }, signal, fetch, { subject });
 }
 
 async function fetchGraphBatch<T>(
@@ -5258,7 +5401,8 @@ async function fetchGraphBatch<T>(
   const url = graphApiUrl("/v1.0/$batch");
   assertAllowedApiUrl(url, "graph");
   // This Graph batch contains GET subrequests only.
-  return readWithBackoff({ url, token }, () => fetchMicrosoftApi(url, {
+  const subject = accountSubject(token);
+  return readWithBackoff({ url, token, subject }, () => fetchMicrosoftApi(url, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${token}`,
@@ -5268,7 +5412,7 @@ async function fetchGraphBatch<T>(
   }, MICROSOFT_API_READ_TIMEOUT_MS, async (response) => {
     if (!response.ok) throw await readMicrosoftApiError(response);
     return (await response.json()) as GraphBatchResponse<T>;
-  }, signal), signal);
+  }, signal, fetch, { subject, batchSize: requests.length }), signal);
 }
 
 function chunkItems<T>(items: T[], chunkSize: number): T[][] {

@@ -70,6 +70,39 @@ body.dark-mode .workspace {
 .workspace .brand h1 { font-weight: 770; letter-spacing: -.4px; color: var(--ink); }
 .workspace .access-count { display: block; font-size: 12px; color: var(--quiet); margin-top: 2px; }
 .workspace .brand img { width: 31px; height: 31px; }
+.workspace .troubleshooting-shortcut {
+  display: flex;
+  position: relative;
+  padding: 0;
+  background: transparent;
+  border-radius: 7px;
+  user-select: none;
+}
+.workspace .troubleshooting-shortcut::after {
+  content: "";
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 8px;
+  height: 8px;
+  border: 2px solid var(--surface);
+  border-radius: 50%;
+  background: var(--accent);
+}
+.workspace .troubleshooting-toast {
+  position: absolute;
+  z-index: 20;
+  left: 12px;
+  top: calc(100% - 6px);
+  border-radius: 8px;
+  padding: 9px 12px;
+  background: var(--ink);
+  color: var(--surface);
+  box-shadow: 0 2px 6px #0002;
+  pointer-events: none;
+  font-size: 12px;
+  font-weight: 600;
+}
 .workspace .header-actions { grid-template-columns: minmax(0, auto) 34px 34px; gap: 7px; }
 .workspace .header-popover { position: static; min-width: 0; display: flex; justify-content: flex-end; }
 .workspace .header-actions > .icon-btn { background: var(--subtle); border: 1px solid var(--line); }

@@ -69,6 +69,8 @@ import { sanitizePortalRecoveryStatus } from "../lib/portalRecoveryTabs";
 import { EXTENSION_DURATION_OPTIONS, buildTrackedRequestExtensionPlan, formatExtensionDuration } from "../lib/requestExtension";
 import { getIdentityContext } from "../lib/identityContext";
 import { stringifySupportReport } from "../lib/supportReport";
+import { startGithubTrace } from "../lib/troubleshootingClient";
+import { TroubleshootingPanel } from "./TroubleshootingPanel";
 import { sanitizeErrorMessage } from "../lib/security";
 import { DEACTIVATION_RETRY_KEY, loadDeactivationRetries, type DeactivationRetry } from "../lib/deactivationRetry";
 import {
@@ -3232,6 +3234,7 @@ function DiagnosticsPanel({
     <section className="panel">
       <h2>Diagnostics</h2>
       <p className="muted">Safe local status information for troubleshooting. Tokens and raw authorization headers are not displayed.</p>
+      <TroubleshootingPanel />
       <div className="diagnostics-report-card settings-section-gap">
         <div>
           <h3>Sanitized support report</h3>
@@ -5058,7 +5061,7 @@ function ResetDataPanel({
       <div className="settings-danger-zone reset-extension-zone">
         <div>
           <h3>On this installation</h3>
-          <p className="muted">This removes settings, aliases, favorites, justifications, bundles, usage and request history, learned names, caches, drafts, tracked requests, and captured session tokens. Microsoft access stays unchanged.</p>
+          <p className="muted">This removes settings, aliases, favorites, justifications, bundles, usage and request history, learned names, caches, drafts, tracked requests, and captured session tokens. It also stops troubleshooting and clears its local history. Downloaded ZIPs and Microsoft access stay unchanged.</p>
           <h3>Across linked installations</h3>
           <p>Shared settings and history are deleted from browser sync. Sync pauses on linked installations when they receive the deletion. If offline, the browser retries later. Local copies on other devices may remain.</p>
         </div>
@@ -5217,12 +5220,20 @@ function buildChangelogItem(release: Record<string, unknown>): ChangelogItem {
 async function fetchGithubJson(url: string): Promise<unknown> {
   const controller = new AbortController();
   const timeoutId = window.setTimeout(() => controller.abort(), CHANGELOG_FETCH_TIMEOUT_MS);
+  const finish = startGithubTrace(url);
+  let status = 0;
   try {
     const response = await fetch(url, { signal: controller.signal });
+    status = response.status;
     if (!response.ok) {
       throw new Error(`GitHub returned ${response.status}`);
     }
-    return await response.json();
+    const result = await response.json();
+    finish(status, "success");
+    return result;
+  } catch (error) {
+    finish(status, controller.signal.aborted ? "timeout" : status ? "error" : "network");
+    throw error;
   } finally {
     window.clearTimeout(timeoutId);
   }

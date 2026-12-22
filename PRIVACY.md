@@ -1,6 +1,6 @@
 # QuickPIM++ Privacy Policy
 
-Effective date: November 1, 2026
+Effective date: December 22, 2026
 
 QuickPIM++ is a local-first browser extension for activating Microsoft Entra Privileged Identity Management roles, Azure resource roles, and PIM-enabled groups.
 
@@ -28,8 +28,21 @@ QuickPIM++ uses this data only to:
 - Store local preferences and convenience data such as aliases, favorites, justifications, bundles, and enabled features.
 - Optionally synchronize a bounded subset of preferences, aliases, favorites, justifications, bundles, usage counters, and recent activity through Chrome Sync or Microsoft Edge Sync.
 - Display public changelog information from the QuickPIM++ GitHub repository in Settings.
+- Help investigate an issue when you enable advanced troubleshooting.
 
 QuickPIM++ avoids fetching feature areas that are disabled in Preferences, and Access Setup only checks portal access required by enabled role features.
+
+## Optional advanced troubleshooting
+
+Advanced troubleshooting is off by default. Enable it under **Settings → Diagnostics** before reproducing an issue. It stays on for this browser profile until you turn it off, including after a browser restart. It can cover multiple accounts used in that profile.
+
+QuickPIM++ records a timeline of its own API operations, response status and counts, timings, retries, session availability, recovery steps and warning states. Temporary labels link repeated activity for the same account or scoped role when identifiers are available. They change at least every 24 hours of recording and when you clear the log. The export includes the time you marked the incident, the extension version, browser family and major version, and a summary of access availability.
+
+The timeline excludes tokens, credentials, cookies, headers, raw URLs, request and response bodies, account and role names, identifiers supplied by Microsoft, ticket details, justifications and free-text errors. It does not record your browsing activity. QuickPIM++ encrypts the events on your device before storing them. Local indexing uses timestamps, sizes and counts. The recording preference, temporary label key and logs are excluded from settings backups and browser sync.
+
+Events expire after 24 hours. If the browser is closed or the device is asleep, cleanup resumes when the extension runs again. Exports exclude expired events. To limit disk use, QuickPIM++ keeps the newest 8,192 encrypted batches up to 24 MiB. Diagnostics warns you if the history is incomplete.
+
+**Export last 24 hours** downloads a ZIP containing encrypted files. While recording, clicking the logo inside the popup five times within three seconds does the same. Only the developer holds the private key to read these files. You decide whether to share a report. Nothing is sent automatically. **Clear data** removes local troubleshooting history and keeps recording on. Turning recording off or resetting the extension also clears the history. Downloaded or previously shared copies are separate.
 
 ## Data Storage
 
@@ -58,7 +71,7 @@ QuickPIM++ requests the minimum browser permissions needed for its purpose:
 - `storage` to keep local settings, aliases, learned names, cached data, session-only captured portal tokens, temporary recovery-tab identifiers, and the optional browser-account sync payload.
 - `webRequest` to detect Microsoft portal requests containing usable Microsoft Graph or Azure Management bearer tokens.
 - `tabGroups` to place extension-created portal-recovery pages in a labeled collapsed group; QuickPIM++ does not use it to reorganize unrelated tabs.
-- `alarms` to refresh stale role data, check unresolved QuickPIM++ requests, and run an explicitly accepted deactivation retry after Microsoft's minimum active duration, using bounded one-shot schedules.
+- `alarms` to refresh stale role data, check unresolved QuickPIM++ requests, expire optional troubleshooting events and run an explicitly accepted deactivation retry after Microsoft's minimum active duration.
 - Optional `notifications`, requested only when enabled in Preferences, to report request status changes or approaching expiry.
 - Access to `graph.microsoft.com` and `management.azure.com` to read PIM data and submit activation requests for enabled features.
 - Access to `entra.microsoft.com` to support portal-driven token capture during Access Setup.
@@ -78,6 +91,6 @@ You can also remove all local extension data by uninstalling QuickPIM++ from the
 
 ## Contact
 
-For issues or questions, use the QuickPIM++ GitHub repository:
+Keep troubleshooting ZIPs private. Do not attach them to public issues.
 
-https://github.com/RobinMJD/QuickPIM-PlusPlus
+For questions, visit the [QuickPIM++ GitHub repository](https://github.com/RobinMJD/QuickPIM-PlusPlus).

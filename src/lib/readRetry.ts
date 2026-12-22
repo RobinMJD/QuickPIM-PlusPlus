@@ -1,13 +1,14 @@
 import { MicrosoftApiError } from "./microsoftApiError";
 import { isTransientMicrosoftFailure } from "./requestOutcome";
 import { sanitizeErrorMessage } from "./security";
+import { captureDecisionTrace, traceReadWait, type TraceSubject } from "./troubleshootingNetwork";
 
 const RETRY_DELAY_MS = 250;
 const MAX_INLINE_WAIT_MS = 5_000;
 const MAX_RETRIES_IN_FLIGHT = 3;
 const MAX_BACKOFFS = 128;
 const retryAt = new Map<string, number>();
-type ReadScope = { url: string; token: string };
+type ReadScope = { url: string; token: string; subject?: TraceSubject };
 let running = 0;
 const waiting: Array<() => void> = [];
 
@@ -50,8 +51,12 @@ export async function rememberReadBackoff(error: unknown, scope: ReadScope): Pro
 }
 
 export async function readWithBackoff<T>(scope: ReadScope, operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  const report = captureDecisionTrace();
   const remaining = await readBackoffMs(scope);
-  if (remaining) throw new MicrosoftApiError(`Microsoft asked to wait. Try again in ${Math.ceil(remaining / 1000)} seconds.`, 429);
+  if (remaining) {
+    report(() => traceReadWait(scope.url, "cooldown", remaining, scope.subject));
+    throw new MicrosoftApiError(`Microsoft asked to wait. Try again in ${Math.ceil(remaining / 1000)} seconds.`, 429);
+  }
   return retryRead(async () => {
     try {
       return await operation();
@@ -59,22 +64,33 @@ export async function readWithBackoff<T>(scope: ReadScope, operation: () => Prom
       await rememberReadBackoff(error, scope);
       throw error;
     }
-  }, signal);
+  }, signal, scope.url, scope.subject, report);
 }
 
-export async function retryRead<T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+export async function retryRead<T>(
+  operation: () => Promise<T>, signal?: AbortSignal, url?: string, subject?: TraceSubject, report = captureDecisionTrace()
+): Promise<T> {
   try {
     return await operation();
   } catch (error) {
-    return retryFailedRead(error, operation, signal);
+    return retryFailedRead(error, operation, signal, url, subject, report);
   }
 }
 
-export async function retryFailedRead<T>(error: unknown, operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+export async function retryFailedRead<T>(
+  error: unknown, operation: () => Promise<T>, signal?: AbortSignal, url?: string, subject?: TraceSubject,
+  report = captureDecisionTrace()
+): Promise<T> {
   const transient = error instanceof MicrosoftApiError
     ? error.status >= 500 || [408, 425, 429].includes(error.status)
     : isTransientMicrosoftFailure(sanitizeErrorMessage(error));
   const delay = getReadRetryDelay(error instanceof MicrosoftApiError ? error.retryAfter : undefined);
+  if (transient && !signal?.aborted) {
+    report(() => {
+      if (delay !== undefined) traceReadWait(url, "retry", delay, subject);
+      else if (error instanceof MicrosoftApiError) traceReadWait(url, "cooldown", retryDelay(error.retryAfter), subject);
+    });
+  }
   if (!transient || delay === undefined || signal?.aborted) throw error;
   await new Promise((resolve) => setTimeout(resolve, delay));
   if (signal?.aborted) throw error;

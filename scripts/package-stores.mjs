@@ -7,6 +7,7 @@ import { assertEdgeCompatibility } from "./check-edge-compatibility.mjs";
 export const STORE_PACKAGE_SUFFIX = "chromium-stores";
 const LEGACY_STORE_PACKAGE_SUFFIXES = Object.freeze(["chrome-webstore", "edge-addons"]);
 const ALLOWED_PACKAGE_EXTENSIONS = new Set([".css", ".html", ".ico", ".js", ".json", ".png", ".svg", ".webp", ".woff", ".woff2"]);
+const ALLOWED_NOTICES = new Set(["img/lucide/LICENSE.txt", "THIRD_PARTY_NOTICES.txt"]);
 const FORBIDDEN_PACKAGE_SEGMENTS = new Set(["node_modules", "playwright-report", "test-results", "tests"]);
 
 export function getStorePackagePath(version, releaseDir = "release") {
@@ -38,7 +39,7 @@ export function verifyStorePackage(zipPath, expectedVersion) {
       entry.split("/").some((segment) => FORBIDDEN_PACKAGE_SEGMENTS.has(segment)) ||
       /(^|\/)\.(?:DS_Store|git|gitignore|env)/i.test(entry) ||
       /\.map$/i.test(entry) ||
-      (entry !== "img/lucide/LICENSE.txt" && !entry.endsWith("/") && !ALLOWED_PACKAGE_EXTENSIONS.has(extname(entry).toLowerCase()))
+      (!ALLOWED_NOTICES.has(entry) && !entry.endsWith("/") && !ALLOWED_PACKAGE_EXTENSIONS.has(extname(entry).toLowerCase()))
   );
   if (unsafeEntry) {
     throw new Error(`Store package contains an unsafe or unwanted entry: ${unsafeEntry}`);

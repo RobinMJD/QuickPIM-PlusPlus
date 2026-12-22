@@ -59,6 +59,8 @@ describe("versioning and extension manifest", () => {
 
   test("keeps build-only tooling out of production dependencies", () => {
     expect(packageJson.dependencies).toEqual({
+      "age-encryption": "0.4.0",
+      fflate: "0.8.4",
       react: packageJson.dependencies.react,
       "react-dom": packageJson.dependencies["react-dom"]
     });

@@ -10,7 +10,7 @@ QuickPIM++ keeps just-in-time access intact while removing the repeated portal n
   <a href="https://microsoftedge.microsoft.com/addons/detail/quickpim/kkonicmefghaignpfelhjfpmpecjgfld"><img src="docs/images/store-badges/microsoft-edge-addons.png" alt="Get it from Microsoft Edge" height="58"></a>
 </p>
 
-Current version: **v2.20.1**
+Current version: **v2.21.0**
 
 ![QuickPIM++ popup showing eligible Microsoft Entra roles](docs/images/screenshot-01-popup-roles-1280x800.png)
 
@@ -107,6 +107,15 @@ QuickPIM++ does not run a developer-controlled service and does not ask you to c
 - Runtime messages, JWTs, API destinations, request payloads, imported settings, and surfaced errors are validated or sanitized.
 
 Read the complete [privacy policy](PRIVACY.md) and [security review](SECURITY_REVIEW.md).
+
+## Troubleshooting an intermittent issue
+
+1. Turn on **Settings → Diagnostics → Advanced troubleshooting** before reproducing the issue. Recording is off by default and stays on until you switch it off.
+2. When the problem appears, click the QuickPIM++ logo **inside the popup five times within three seconds**. You can also use **Export last 24 hours** in Diagnostics. Both mark the incident time and download a ZIP.
+3. Share the ZIP privately with the developer if you choose. Only the developer can read the encrypted contents. Nothing is sent automatically.
+4. Select **Clear data** to start a fresh recording, or turn the feature off to stop and erase local history. Downloaded copies remain under your control.
+
+The timeline includes request and response summaries, timing, retries and recovery decisions. Temporary labels link repeated activity. It excludes sensitive authentication data, names and raw payloads. See [retention and privacy details](PRIVACY.md#optional-advanced-troubleshooting).
 
 ## Requirements And Limits
 

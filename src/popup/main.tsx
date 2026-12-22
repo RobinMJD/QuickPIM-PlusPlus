@@ -90,6 +90,8 @@ import {
 import { isOperationTimeoutError } from "../lib/async";
 import { isTokenStatus, refreshTokenStatusFreshness } from "../lib/token";
 import { sendRuntimeMessage } from "../lib/runtimeMessaging";
+import { reportSourceState } from "../lib/troubleshootingClient";
+import { sourceActionLabel, sourceWarningState, TroubleshootingShortcut, usePopupTroubleshooting } from "./Troubleshooting";
 import { sanitizeErrorMessage } from "../lib/security";
 import {
   activationItemIdentitiesMatch,
@@ -299,6 +301,7 @@ function PopupApp() {
   const [referenceData, setReferenceData] = useState<ReferenceDataCache | undefined>();
   const [accessCapabilities, setAccessCapabilities] = useState<AccessCapabilityItem[]>([]);
   const [portalRecoveryStatus, setPortalRecoveryStatus] = useState<PortalRecoveryStatus>(() => emptyPortalRecoveryStatus());
+  const troubleshootingEnabled = usePopupTroubleshooting(unverifiedTargets, portalRecoveryStatus);
   const [search, setSearch] = useState("");
   const [sortMode, setSortMode] = useState<SortMode>("name");
   const [sortDirection, setSortDirection] = useState<SortDirection>("ascending");
@@ -2195,6 +2198,7 @@ function PopupApp() {
   const reviewBlocked = !identityVerified || selectedItems.length !== selectedIds.size || selectedItems.some(isUnavailable);
   const loadRoles = () => {
     if (manualRefreshRunId.current !== undefined) return;
+    if (troubleshootingEnabled) manualRefreshTargets.forEach(target => reportSourceState(target, "refresh-click"));
     if (isPortalInteractionRequired) { void continueMicrosoftSignIn(); return; }
     if (showInitialAccessState) setTab("all");
     void refresh({ force: true, showLoading: false, targets: manualRefreshTargets, recoverMissingPortalAccess: true, userInitiated: true });
@@ -2266,7 +2270,7 @@ function PopupApp() {
     <main className={`app-shell workspace ${reviewing ? "activation-review-open" : ""}`}>
       {!reviewing && <header className="app-header">
         <div className="brand">
-          <img src="/img/QuickPim48.png" alt="" />
+          {troubleshootingEnabled ? <TroubleshootingShortcut /> : <img src="/img/QuickPim48.png" alt="" />}
           <div>
             <h1>QuickPIM++</h1>
             {hasActivationDataLoaded && <span className="access-count" role="status">
@@ -2340,13 +2344,13 @@ function PopupApp() {
             ? "Microsoft rejected this session. Retry to refresh access."
             : `Status unavailable. ${lastVerifiedAt[target] ? "Last checked " + new Date(lastVerifiedAt[target]!).toLocaleString() + "." : "Check again before requesting access."}`}</span>
           <button className="btn" aria-label={`Retry ${tabLabel(target)}`}
-            disabled={isManualRefreshing || (portalRecoveryStatus.managedTargets.includes(target) && !portalRecoveryStatus.interactionTargets.includes(target))}
+            disabled={isManualRefreshing || sourceWarningState(target, portalRecoveryStatus) === "checking"}
             onClick={() => {
               if (manualRefreshRunId.current !== undefined) return;
+              if (troubleshootingEnabled) reportSourceState(target, "retry-click");
               if (portalRecoveryStatus.interactionTargets.includes(target)) void continueMicrosoftSignIn();
               else void refresh({ force: true, targets: [target], showLoading: false, userInitiated: true, recoverMissingPortalAccess: true });
-            }}>{portalRecoveryStatus.interactionTargets.includes(target) ? "Sign in"
-              : portalRecoveryStatus.managedTargets.includes(target) ? "Checking…" : "Retry"}</button>
+            }}>{sourceActionLabel[sourceWarningState(target, portalRecoveryStatus)]}</button>
         </div>
       ))}
 

@@ -11,6 +11,17 @@ import {
 } from "../scripts/package-stores.mjs";
 
 describe("shared Chromium Store packaging", () => {
+  test("ships matching license text for all installed runtime dependencies", () => {
+    const notices = readFileSync("public/THIRD_PARTY_NOTICES.txt", "utf8");
+    const { packages } = JSON.parse(readFileSync("package-lock.json", "utf8"));
+    for (const [path, dependency] of Object.entries(packages)) {
+      if (!path.startsWith("node_modules/") || dependency.dev || dependency.link) continue;
+      const name = path.split("node_modules/").at(-1);
+      expect(notices).toContain(`${name} ${dependency.version}`);
+      expect(notices).toContain(readFileSync(join(path, "LICENSE"), "utf8").trim());
+    }
+  });
+
   test("uses one neutral package for Chrome and Edge", () => {
     const version = "9.8.7";
     const path = getStorePackagePath(version, "release");
@@ -31,6 +42,7 @@ describe("shared Chromium Store packaging", () => {
     writeFileSync(join(distDir, "popup.html"), "<!doctype html>");
     mkdirSync(join(distDir, "img", "lucide"), { recursive: true });
     writeFileSync(join(distDir, "img", "lucide", "LICENSE.txt"), "Icon license");
+    writeFileSync(join(distDir, "THIRD_PARTY_NOTICES.txt"), readFileSync("public/THIRD_PARTY_NOTICES.txt"));
     const legacyChrome = join(releaseDir, `quickpim-plusplus-v${version}-chrome-webstore.zip`);
     const legacyEdge = join(releaseDir, `quickpim-plusplus-v${version}-edge-addons.zip`);
     writeFileSync(legacyChrome, "stale");
@@ -40,6 +52,7 @@ describe("shared Chromium Store packaging", () => {
       const paths = packageStores({ distDir, releaseDir, version });
       expect(readdirSync(releaseDir)).toEqual([`quickpim-plusplus-v${version}-chromium-stores.zip`]);
       expect(existsSync(paths.shared)).toBe(true);
+      expect(verifyStorePackage(paths.shared, version).entries).toContain("THIRD_PARTY_NOTICES.txt");
       expect(paths.chrome).toBe(paths.shared);
       expect(paths.edge).toBe(paths.shared);
       expect(existsSync(legacyChrome)).toBe(false);
@@ -67,6 +80,10 @@ describe("shared Chromium Store packaging", () => {
       writeFileSync(join(distDir, "debug.txt"), "debug");
       expect(() => packageStores({ distDir, releaseDir, version })).toThrow(/unsafe or unwanted entry/i);
       rmSync(join(distDir, "debug.txt"));
+      mkdirSync(join(distDir, "assets"));
+      writeFileSync(join(distDir, "assets", "THIRD_PARTY_NOTICES.txt"), "wrong location");
+      expect(() => packageStores({ distDir, releaseDir, version })).toThrow(/unsafe or unwanted entry/i);
+      rmSync(join(distDir, "assets", "THIRD_PARTY_NOTICES.txt"));
       expect(() => packageStores({ distDir, releaseDir, version })).toThrow(/missing manifest-referenced file/i);
     } finally {
       rmSync(root, { recursive: true, force: true });

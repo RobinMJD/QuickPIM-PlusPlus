@@ -1,5 +1,6 @@
 import { describe, expect, test, vi } from "vitest";
 import { BROWSER_SYNC_PENDING_PURGE_KEY } from "../src/lib/browserSync";
+import { TROUBLESHOOTING_KEY } from "../src/lib/troubleshooting";
 import {
   EXTENSION_RESET_PENDING_KEY,
   resetExtensionData,
@@ -35,6 +36,18 @@ function createApis(overrides: Partial<ExtensionResetApis> = {}): ExtensionReset
 }
 
 describe("full extension reset", () => {
+  test("a failed diagnostic purge cannot retain session credentials or reset unrelated data on restart", async () => {
+    const local = createLocalStorage({ [TROUBLESHOOTING_KEY]: "on", settings: { favorites: ["old-role"] } });
+    const clear = vi.fn().mockRejectedValueOnce(new Error("storage busy")).mockResolvedValue(undefined);
+    const apis = createApis({ local, resetTroubleshooting: clear });
+    await expect(resetExtensionData(apis)).rejects.toThrow("storage busy");
+    expect(apis.session.clear).toHaveBeenCalledOnce();
+    expect(local.data).toEqual({ [TROUBLESHOOTING_KEY]: "purging" });
+    await local.set({ settings: "new" });
+    expect(await resumePendingExtensionReset(local, apis.session, clear)).toBe(false);
+    expect(local.data.settings).toBe("new");
+    expect(clear).toHaveBeenCalledOnce();
+  });
   test("refuses to clear data while a request operation is running", async () => {
     const apis = createApis({
       loadRequestOperations: vi.fn(async () => [{ state: "running" } as never])
@@ -75,6 +88,12 @@ describe("full extension reset", () => {
     expect(local.data).toEqual({
       [BROWSER_SYNC_PENDING_PURGE_KEY]: expect.objectContaining({ lastError: "sync unavailable" })
     });
+  });
+
+  test("joins the diagnostics queue even between the two markers of an in-progress clear", async () => {
+    const resetTroubleshooting = vi.fn(async () => undefined);
+    await resetExtensionData(createApis({ local: createLocalStorage({}), resetTroubleshooting }));
+    expect(resetTroubleshooting).toHaveBeenCalledOnce();
   });
 
   test("still clears storage when optional browser cleanup fails", async () => {

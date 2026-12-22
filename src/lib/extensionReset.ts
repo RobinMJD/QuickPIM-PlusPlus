@@ -1,7 +1,9 @@
 import { BROWSER_SYNC_PENDING_PURGE_KEY, createBrowserSyncPurgeMarker } from "./browserSync";
+import { TROUBLESHOOTING_KEY } from "./troubleshooting";
 import type { RequestOperationRecord } from "./types";
 
 export interface ExtensionResetApis {
+  resetTroubleshooting?: () => Promise<void>;
   loadRequestOperations(): Promise<RequestOperationRecord[]>;
   hasInFlightTasks(): boolean;
   closePortalRecoveryTabs(): Promise<unknown>;
@@ -28,17 +30,27 @@ interface ResetSessionStorageLike {
 
 export async function resumePendingExtensionReset(
   local: ResetStorageAreaLike,
-  session: ResetSessionStorageLike
+  session: ResetSessionStorageLike,
+  resetTroubleshooting?: () => Promise<void>
 ): Promise<boolean> {
   const { [EXTENSION_RESET_PENDING_KEY]: marker } = await local.get(EXTENSION_RESET_PENDING_KEY);
   if (!marker) return false;
   const keepSyncPurge = typeof marker === "object" && "keepSyncPurge" in marker && marker.keepSyncPurge === true;
   await session.clear();
-  const dataKeys = Object.keys(await local.get(null)).filter((key) =>
+  const data = await local.get(null);
+  const eraseDiagnostics = !!resetTroubleshooting && TROUBLESHOOTING_KEY in data;
+  const dataKeys = Object.keys(data).filter((key) =>
     key !== EXTENSION_RESET_PENDING_KEY && !(keepSyncPurge && key === BROWSER_SYNC_PENDING_PURGE_KEY)
+    && !(eraseDiagnostics && key === TROUBLESHOOTING_KEY)
   );
   if (dataKeys.length) await local.remove(dataKeys);
+  // Keep the diagnostic retry independent. A failed IndexedDB clear must
+  // never preserve credentials or reset unrelated new data on next startup.
+  if (eraseDiagnostics) await local.set({ [TROUBLESHOOTING_KEY]: "purging" });
   await local.remove(EXTENSION_RESET_PENDING_KEY);
+  // An enable or clear already queued in the recorder may be between markers.
+  // Always join that queue, even when the previous snapshot had no marker.
+  await resetTroubleshooting?.();
   return true;
 }
 
@@ -70,7 +82,7 @@ export async function resetExtensionData(apis: ExtensionResetApis): Promise<void
     [EXTENSION_RESET_PENDING_KEY]: { version: 1, keepSyncPurge: Boolean(pendingSyncPurge) },
     ...(pendingSyncPurge ? { [BROWSER_SYNC_PENDING_PURGE_KEY]: pendingSyncPurge } : {})
   });
-  await resumePendingExtensionReset(apis.local, apis.session);
+  await resumePendingExtensionReset(apis.local, apis.session, apis.resetTroubleshooting);
 
   await Promise.allSettled([
     apis.clearAlarms(),
